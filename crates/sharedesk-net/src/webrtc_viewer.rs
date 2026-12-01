@@ -1,0 +1,508 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Result};
+use bytes::Bytes;
+use tokio::sync::RwLock;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::setting_engine::SettingEngine;
+use webrtc::api::APIBuilder;
+use webrtc::data_channel::data_channel_message::DataChannelMessage as WebRtcDcMsg;
+use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::interceptor::registry::Registry;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::peer_connection::RTCPeerConnection;
+
+use sharedesk_audio::{create_default_audio_player, LowLatencyOpusDecoder};
+use sharedesk_codec::{DecodedFrame, LowLatencyDecoder};
+use sharedesk_proto::{
+    ClientToServer, DataChannelMessage, DisplayInfo, HostTelemetry, IceServerConfig, InputEvent,
+    VideoCodec,
+};
+
+use crate::file_transfer::{
+    handle_incoming_file_msg, send_file_over_dc, FileTransferState, TransferRecord,
+};
+use crate::rtp_h264::H264RtpDepacketizer;
+use crate::signaling::SignalingHandle;
+use crate::webrtc_host::to_rtc_ice_servers;
+
+#[derive(Debug, Clone, Default)]
+pub struct ViewerStats {
+    pub connection_state: String,
+    pub decode_fps: f32,
+    pub rtt_ms: f32,
+    pub rx_kbps: f32,
+    pub frames_received: u64,
+    pub audio_packets_received: u64,
+    pub host_telemetry: HostTelemetry,
+}
+
+#[derive(Default)]
+pub struct ViewerSharedState {
+    pub latest_frame: Option<DecodedFrame>,
+    pub frame_generation: u64,
+    pub stats: ViewerStats,
+    pub displays: Vec<DisplayInfo>,
+    pub active_display: usize,
+    pub transfers: Vec<TransferRecord>,
+}
+
+impl std::fmt::Debug for ViewerSharedState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ViewerSharedState")
+            .field("has_frame", &self.latest_frame.is_some())
+            .field("frame_generation", &self.frame_generation)
+            .field("displays", &self.displays.len())
+            .field("active_display", &self.active_display)
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+pub struct ViewerSession {
+    pub session_id: Uuid,
+    pc: Arc<RTCPeerConnection>,
+    dc: Arc<RwLock<Option<Arc<RTCDataChannel>>>>,
+    file_dc: Arc<RwLock<Option<Arc<RTCDataChannel>>>>,
+    pub file_state: Arc<Mutex<FileTransferState>>,
+    pub shared: Arc<Mutex<ViewerSharedState>>,
+    stop_flag: Arc<AtomicBool>,
+    mute_audio: Arc<AtomicBool>,
+    signaling: SignalingHandle,
+}
+
+impl ViewerSession {
+    pub async fn new(
+        session_id: Uuid,
+        ice_servers: Vec<IceServerConfig>,
+        signaling: SignalingHandle,
+    ) -> Result<Self> {
+        Self::new_with_options(session_id, ice_servers, signaling, false, None).await
+    }
+
+    pub async fn new_with_options(
+        session_id: Uuid,
+        ice_servers: Vec<IceServerConfig>,
+        signaling: SignalingHandle,
+        silent_audio: bool,
+        download_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_default_codecs()?;
+
+        let mut registry = Registry::new();
+        registry = register_default_interceptors(registry, &mut media_engine)?;
+
+        let mut setting_engine = SettingEngine::default();
+        setting_engine.set_include_loopback_candidate(true);
+
+        let api = APIBuilder::new()
+            .with_media_engine(media_engine)
+            .with_interceptor_registry(registry)
+            .with_setting_engine(setting_engine)
+            .build();
+
+        let rtc_config = RTCConfiguration {
+            ice_servers: to_rtc_ice_servers(&ice_servers),
+            ..Default::default()
+        };
+
+        let pc = Arc::new(api.new_peer_connection(rtc_config).await?);
+
+        let shared = Arc::new(Mutex::new(ViewerSharedState {
+            stats: ViewerStats {
+                connection_state: "Connecting".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let dc_holder: Arc<RwLock<Option<Arc<RTCDataChannel>>>> = Arc::new(RwLock::new(None));
+        let file_dc_holder: Arc<RwLock<Option<Arc<RTCDataChannel>>>> = Arc::new(RwLock::new(None));
+        let file_state = Arc::new(Mutex::new(FileTransferState::new(download_dir)));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mute_audio = Arc::new(AtomicBool::new(silent_audio));
+
+        // Forward ICE candidates to host
+        {
+            let sig = signaling.clone();
+            pc.on_ice_candidate(Box::new(move |cand| {
+                let sig = sig.clone();
+                Box::pin(async move {
+                    if let Some(c) = cand {
+                        if let Ok(init) = c.to_json() {
+                            let _ = sig.send(ClientToServer::IceCandidate {
+                                session_id,
+                                candidate: init.candidate,
+                                sdp_mid: init.sdp_mid,
+                                sdp_mline_index: init.sdp_mline_index,
+                            });
+                        }
+                    }
+                })
+            }));
+        }
+
+        // Track connection state in HUD
+        {
+            let shared_c = Arc::clone(&shared);
+            let stop_c = Arc::clone(&stop_flag);
+            pc.on_peer_connection_state_change(Box::new(move |state| {
+                let shared_c = Arc::clone(&shared_c);
+                let stop_c = Arc::clone(&stop_c);
+                Box::pin(async move {
+                    info!(%session_id, ?state, "viewer peer connection state changed");
+                    if let Ok(mut s) = shared_c.lock() {
+                        s.stats.connection_state = format!("{state:?}");
+                    }
+                    if matches!(
+                        state,
+                        RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
+                    ) {
+                        stop_c.store(true, Ordering::SeqCst);
+                    }
+                })
+            }));
+        }
+
+        // Receive control & file-transfer DataChannels from Host
+        {
+            let dc_holder_c = Arc::clone(&dc_holder);
+            let file_dc_holder_c = Arc::clone(&file_dc_holder);
+            let file_state_c = Arc::clone(&file_state);
+            let shared_c = Arc::clone(&shared);
+            let stop_c = Arc::clone(&stop_flag);
+
+            pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
+                let dc_holder_c = Arc::clone(&dc_holder_c);
+                let file_dc_holder_c = Arc::clone(&file_dc_holder_c);
+                let file_state_c = Arc::clone(&file_state_c);
+                let shared_c = Arc::clone(&shared_c);
+                let stop_c = Arc::clone(&stop_c);
+                Box::pin(async move {
+                    let label = dc.label().to_string();
+                    info!(%label, "viewer received WebRTC DataChannel");
+
+                    if label == "sharedesk-files" {
+                        *file_dc_holder_c.write().await = Some(Arc::clone(&dc));
+                        let fdc = Arc::clone(&dc);
+                        let fst = Arc::clone(&file_state_c);
+                        let sh = Arc::clone(&shared_c);
+                        dc.on_message(Box::new(move |msg: WebRtcDcMsg| {
+                            let fdc = Arc::clone(&fdc);
+                            let fst = Arc::clone(&fst);
+                            let sh = Arc::clone(&sh);
+                            Box::pin(async move {
+                                handle_incoming_file_msg(fdc, Arc::clone(&fst), &msg.data).await;
+                                let snapshot = fst.lock().unwrap().snapshot();
+                                if let Ok(mut s) = sh.lock() {
+                                    s.transfers = snapshot;
+                                }
+                            })
+                        }));
+                        return;
+                    }
+
+                    *dc_holder_c.write().await = Some(Arc::clone(&dc));
+
+                    let shared_msg = Arc::clone(&shared_c);
+                    dc.on_message(Box::new(move |msg: WebRtcDcMsg| {
+                        let shared_msg = Arc::clone(&shared_msg);
+                        Box::pin(async move {
+                            let Ok(decoded) = DataChannelMessage::from_bytes(&msg.data) else {
+                                return;
+                            };
+                            match decoded {
+                                DataChannelMessage::Pong { client_time_us, .. } => {
+                                    let now = now_us();
+                                    if now >= client_time_us {
+                                        let rtt_ms = (now - client_time_us) as f32 / 1000.0;
+                                        if let Ok(mut st) = shared_msg.lock() {
+                                            st.stats.rtt_ms = rtt_ms;
+                                        }
+                                    }
+                                }
+                                DataChannelMessage::Telemetry(tele) => {
+                                    if let Ok(mut st) = shared_msg.lock() {
+                                        st.active_display = tele.active_display;
+                                        st.stats.host_telemetry = tele;
+                                    }
+                                }
+                                DataChannelMessage::DisplayList(list) => {
+                                    if let Ok(mut st) = shared_msg.lock() {
+                                        st.displays = list;
+                                    }
+                                }
+                                DataChannelMessage::ActiveDisplay(idx) => {
+                                    if let Ok(mut st) = shared_msg.lock() {
+                                        st.active_display = idx;
+                                    }
+                                }
+                                DataChannelMessage::ClipboardText(text) => {
+                                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                                        let _ = cb.set_text(text);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        })
+                    }));
+
+                    // Periodic RTT ping task
+                    let dc_ping = Arc::clone(&dc);
+                    tokio::spawn(async move {
+                        let seq = AtomicU32::new(1);
+                        let mut interval = tokio::time::interval(Duration::from_secs(1));
+                        while !stop_c.load(Ordering::SeqCst) {
+                            interval.tick().await;
+                            let ping = DataChannelMessage::Ping {
+                                seq: seq.fetch_add(1, Ordering::Relaxed),
+                                client_time_us: now_us(),
+                            };
+                            if let Ok(bytes) = ping.to_bytes() {
+                                if dc_ping.send(&Bytes::from(bytes)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                })
+            }));
+        }
+
+        // Receive H.264 RTP video track & Opus RTP audio track
+        {
+            let shared_c = Arc::clone(&shared);
+            let stop_c = Arc::clone(&stop_flag);
+            let mute_c = Arc::clone(&mute_audio);
+
+            pc.on_track(Box::new(move |track, _receiver, _transceiver| {
+                let shared_c = Arc::clone(&shared_c);
+                let stop_c = Arc::clone(&stop_c);
+                let mute_c = Arc::clone(&mute_c);
+                tokio::spawn(async move {
+                    let mime = track.codec().capability.mime_type.to_lowercase();
+                    info!(%mime, "viewer attached remote RTP track");
+
+                    if mime.starts_with("audio/") {
+                        let mut decoder = match LowLatencyOpusDecoder::start() {
+                            Ok(d) => d,
+                            Err(err) => {
+                                warn!("viewer Opus decoder init failed: {err}");
+                                return;
+                            }
+                        };
+                        let mut player = create_default_audio_player(silent_audio);
+                        info!(backend = player.backend_name(), "viewer audio playback ready");
+
+                        while !stop_c.load(Ordering::SeqCst) {
+                            let Ok((rtp_pkt, _)) = track.read_rtp().await else {
+                                break;
+                            };
+                            if rtp_pkt.payload.is_empty() {
+                                continue;
+                            }
+                            if decoder.push_opus_packet(&rtp_pkt.payload).is_ok() {
+                                let pcm_frames = decoder.drain_pcm_frames();
+                                if !pcm_frames.is_empty() {
+                                    if let Ok(mut st) = shared_c.lock() {
+                                        st.stats.audio_packets_received += pcm_frames.len() as u64;
+                                    }
+                                    if !mute_c.load(Ordering::Relaxed) {
+                                        for pcm in pcm_frames {
+                                            let _ = player.play_pcm_frame(&pcm);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        decoder.finish();
+                        return;
+                    }
+
+                    let mut depacketizer = H264RtpDepacketizer::new();
+                    let mut decoder: Option<LowLatencyDecoder> = None;
+                    let mut active_dims = (1280u32, 720u32);
+                    let mut window_start = Instant::now();
+                    let mut window_frames = 0u32;
+                    let mut window_bytes = 0usize;
+
+                    while !stop_c.load(Ordering::SeqCst) {
+                        let Ok((rtp_pkt, _)) = track.read_rtp().await else {
+                            break;
+                        };
+                        window_bytes += rtp_pkt.payload.len();
+
+                        // Sync decoder resolution with HostTelemetry if reported
+                        let desired_dims = shared_c
+                            .lock()
+                            .ok()
+                            .and_then(|st| {
+                                let t = &st.stats.host_telemetry;
+                                if t.width >= 64 && t.height >= 64 {
+                                    Some((t.width, t.height))
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(active_dims);
+
+                        if decoder.is_none() || desired_dims != active_dims {
+                            active_dims = desired_dims;
+                            match LowLatencyDecoder::start(
+                                VideoCodec::H264,
+                                active_dims.0,
+                                active_dims.1,
+                            ) {
+                                Ok(d) => decoder = Some(d),
+                                Err(err) => {
+                                    warn!("failed to start viewer H.264 decoder: {err}");
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some(au) = depacketizer.push_rtp(
+                            &rtp_pkt.payload,
+                            rtp_pkt.header.timestamp,
+                            rtp_pkt.header.marker,
+                        ) {
+                            if let Some(dec) = decoder.as_mut() {
+                                if let Err(err) = dec.push_annex_b(&au) {
+                                    debug!("decoder push error: {err}");
+                                }
+                                if let Some(frame) = dec.take_latest_frame() {
+                                    window_frames += 1;
+                                    if let Ok(mut st) = shared_c.lock() {
+                                        st.latest_frame = Some(frame);
+                                        st.frame_generation = st.frame_generation.wrapping_add(1);
+                                        st.stats.frames_received += 1;
+                                    }
+                                }
+                            }
+                        }
+
+                        if window_start.elapsed() >= Duration::from_millis(500) {
+                            let secs = window_start.elapsed().as_secs_f32().max(0.001);
+                            if let Ok(mut st) = shared_c.lock() {
+                                st.stats.decode_fps = window_frames as f32 / secs;
+                                st.stats.rx_kbps = (window_bytes as f32 * 8.0 / 1000.0) / secs;
+                            }
+                            window_start = Instant::now();
+                            window_frames = 0;
+                            window_bytes = 0;
+                        }
+                    }
+                });
+                Box::pin(async {})
+            }));
+        }
+
+        Ok(Self {
+            session_id,
+            pc,
+            dc: dc_holder,
+            file_dc: file_dc_holder,
+            file_state,
+            shared,
+            stop_flag,
+            mute_audio,
+            signaling,
+        })
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.mute_audio.store(muted, Ordering::Relaxed);
+    }
+
+    pub async fn select_display(&self, index: usize) {
+        if let Some(dc) = self.dc.read().await.as_ref() {
+            if let Ok(bytes) = DataChannelMessage::SelectDisplay(index).to_bytes() {
+                let _ = dc.send(&Bytes::from(bytes)).await;
+            }
+        }
+    }
+
+    pub async fn send_file(&self, path: PathBuf) -> Result<Uuid> {
+        let Some(fdc) = self.file_dc.read().await.clone() else {
+            bail!("file transfer channel not ready yet");
+        };
+        let id = send_file_over_dc(fdc, Arc::clone(&self.file_state), path).await?;
+        let snapshot = self.file_state.lock().unwrap().snapshot();
+        if let Ok(mut st) = self.shared.lock() {
+            st.transfers = snapshot;
+        }
+        Ok(id)
+    }
+
+    pub async fn send_clipboard(&self, text: String) {
+        if let Some(dc) = self.dc.read().await.as_ref() {
+            if let Ok(bytes) = DataChannelMessage::ClipboardText(text).to_bytes() {
+                let _ = dc.send(&Bytes::from(bytes)).await;
+            }
+        }
+    }
+
+    pub async fn handle_offer(&self, offer_sdp: String) -> Result<()> {
+        let offer = RTCSessionDescription::offer(offer_sdp)?;
+        self.pc.set_remote_description(offer).await?;
+        let answer = self.pc.create_answer(None).await?;
+        let answer_sdp = answer.sdp.clone();
+        self.pc.set_local_description(answer).await?;
+        self.signaling.send(ClientToServer::SdpAnswer {
+            session_id: self.session_id,
+            sdp: answer_sdp,
+        })?;
+        Ok(())
+    }
+
+    pub async fn add_ice_candidate(
+        &self,
+        candidate: String,
+        sdp_mid: Option<String>,
+        sdp_mline_index: Option<u16>,
+    ) -> Result<()> {
+        self.pc
+            .add_ice_candidate(RTCIceCandidateInit {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+                username_fragment: None,
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn send_input(&self, event: InputEvent) {
+        if let Some(dc) = self.dc.read().await.as_ref() {
+            if let Ok(bytes) = DataChannelMessage::Input(event).to_bytes() {
+                let _ = dc.send(&Bytes::from(bytes)).await;
+            }
+        }
+    }
+
+    pub async fn close(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let _ = self.signaling.send(ClientToServer::EndSession {
+            session_id: self.session_id,
+            reason: Some("viewer disconnected".into()),
+        });
+        let _ = self.pc.close().await;
+    }
+}
+
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+

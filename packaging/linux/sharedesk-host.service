@@ -1,0 +1,15 @@
+[Unit]
+Description=ShareDesk Unattended Remote Desktop Host
+After=graphical-session.target network-online.target pipewire.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sharedesk --headless-host --server https://your-sharedesk-server:8443
+Restart=always
+RestartSec=3
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=graphical-session.target
+

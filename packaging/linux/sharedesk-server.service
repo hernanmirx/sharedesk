@@ -1,0 +1,21 @@
+[Unit]
+Description=ShareDesk Account, Device Directory & WebRTC Signaling Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sharedesk
+Group=sharedesk
+WorkingDirectory=/var/lib/sharedesk
+ExecStart=/usr/local/bin/sharedesk-server \
+  --bind 0.0.0.0:8443 \
+  --db /var/lib/sharedesk/sharedesk.db \
+  --stun stun:stun.l.google.com:19302
+Restart=always
+RestartSec=3
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
+

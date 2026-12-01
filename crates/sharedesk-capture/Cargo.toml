@@ -1,0 +1,26 @@
+[package]
+name = "sharedesk-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sharedesk-proto.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.9", default-features = false, features = ["tokio"] }
+directories.workspace = true
+tokio.workspace = true
+x11rb = { version = "0.13", features = ["shm", "randr"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
