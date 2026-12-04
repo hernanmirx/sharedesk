@@ -473,14 +473,47 @@ impl ShareDeskApp {
                         }
                     } else {
                         ui.centered_and_justified(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Negociando WebRTC P2P con {} ({})...",
-                                    viewer.host_device_id, stats_snapshot.connection_state
-                                ))
-                                .size(18.0)
-                                .color(Color32::LIGHT_GRAY),
-                            );
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(40.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Negociando WebRTC P2P con {} ({} / ICE: {})...",
+                                        viewer.host_device_id,
+                                        stats_snapshot.connection_state,
+                                        stats_snapshot.ice_state,
+                                    ))
+                                    .size(18.0)
+                                    .color(Color32::LIGHT_GRAY),
+                                );
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Paquetes RTP video: {} · Frames decodificados: {} · Audio: {}",
+                                        stats_snapshot.rtp_video_packets,
+                                        stats_snapshot.frames_received,
+                                        stats_snapshot.audio_packets_received,
+                                    ))
+                                    .monospace()
+                                    .color(Color32::from_rgb(150, 190, 220)),
+                                );
+                                if let Some(err) = &stats_snapshot.last_error {
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        RichText::new(format!("⚠ {err}"))
+                                            .size(15.0)
+                                            .color(Color32::from_rgb(255, 110, 110)),
+                                    );
+                                } else if stats_snapshot.rtp_video_packets == 0 {
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Tip: si ICE no pasa a Connected, permite tráfico UDP en el firewall LAN.\nSi ya está Connected pero RTP=0, acepta compartir pantalla en el equipo Host (Wayland) y verifica que FFmpeg esté instalado en ambos equipos.",
+                                        )
+                                        .small()
+                                        .color(Color32::GRAY),
+                                    );
+                                }
+                            });
                         });
                     }
                 });
@@ -637,6 +670,34 @@ impl ShareDeskApp {
                             ));
                         }
                     });
+
+                    #[cfg(target_os = "linux")]
+                    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button("🖥 Re-seleccionar pantallas (Wayland)")
+                                .on_hover_text(
+                                    "Borra el permiso guardado para que en la próxima conexión puedas marcar 1 o varios monitores en el selector de KDE/GNOME.",
+                                )
+                                .clicked()
+                            {
+                                let token_path = directories::ProjectDirs::from(
+                                    "io",
+                                    "sharedesk",
+                                    "ShareDesk",
+                                )
+                                .map(|d| d.config_dir().join("wayland_restore_token"))
+                                .unwrap_or_else(|| PathBuf::from(".sharedesk/wayland_restore_token"));
+                                let _ = std::fs::remove_file(&token_path);
+                                self.status_banner = Some((
+                                    "Permiso Wayland reiniciado: en la próxima conexión podrás elegir 1 o ambos monitores y quedará guardado."
+                                        .into(),
+                                    false,
+                                ));
+                            }
+                        });
+                    }
 
                     if self.host_session_count > 0 {
                         ui.add_space(8.0);

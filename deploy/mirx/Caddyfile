@@ -1,0 +1,8 @@
+# Caddyfile para https://sharedesk.mirx.com.ar
+# Instalar Caddy en Arch Linux: sudo pacman -S caddy
+# Copiar a /etc/caddy/Caddyfile y activar: sudo systemctl enable --now caddy
+
+sharedesk.mirx.com.ar {
+    reverse_proxy 127.0.0.1:8443
+}
+

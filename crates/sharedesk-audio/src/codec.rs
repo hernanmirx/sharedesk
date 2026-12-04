@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
@@ -11,6 +12,29 @@ use crate::{
     AudioError, AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_FRAME_PCM_BYTES,
     AUDIO_FRAME_SAMPLES_PER_CH, AUDIO_SAMPLE_RATE,
 };
+
+fn ffmpeg_audio_cmd() -> Command {
+    let bin_name = if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(bin_name)))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(bin_name));
+
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(path);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 #[derive(Debug, Clone)]
 pub struct OpusPacket {
@@ -29,7 +53,7 @@ pub struct LowLatencyOpusEncoder {
 impl LowLatencyOpusEncoder {
     pub fn start(bitrate_kbps: u32) -> Result<Self, AudioError> {
         let bitrate_arg = format!("{}k", bitrate_kbps.clamp(32, 256));
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = ffmpeg_audio_cmd();
         cmd.args([
             "-hide_banner",
             "-loglevel",
@@ -170,7 +194,7 @@ pub struct LowLatencyOpusDecoder {
 
 impl LowLatencyOpusDecoder {
     pub fn start() -> Result<Self, AudioError> {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = ffmpeg_audio_cmd();
         cmd.args([
             "-hide_banner",
             "-loglevel",

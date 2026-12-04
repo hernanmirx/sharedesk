@@ -5,7 +5,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use sharedesk_proto::VideoCodec;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::encoder::EncodedPacket;
 use crate::nal::AnnexBAccessUnitAssembler;
@@ -32,6 +32,7 @@ impl ZeroCopyGpuBackend {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn has_gst_plugin(name: &str) -> bool {
     Command::new("gst-inspect-1.0")
         .arg(name)
@@ -106,7 +107,8 @@ impl ZeroCopyPipeWireEncoder {
         let src_arg = format!("path={node_id}");
         let caps_size = format!("video/x-raw,width={width},height={height}");
         let bitrate_arg = format!("bitrate={kbps}");
-        let keyint_arg = format!("key-int-max={fps_clamped}");
+        let keyint = fps_clamped.min(30);
+        let keyint_arg = format!("key-int-max={keyint}");
 
         let mut cmd = Command::new("gst-launch-1.0");
         match backend {
@@ -116,7 +118,7 @@ impl ZeroCopyPipeWireEncoder {
                     "pipewiresrc",
                     &src_arg,
                     "do-timestamp=true",
-                    "keepalive-time=1000",
+                    "keepalive-time=50",
                     "!",
                     "vapostproc",
                     "!",
@@ -128,7 +130,7 @@ impl ZeroCopyPipeWireEncoder {
                     &keyint_arg,
                     "b-frames=0",
                     "!",
-                    "video/x-h264,stream-format=byte-stream,alignment=au",
+                    "video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au",
                     "!",
                     "h264parse",
                     "config-interval=-1",
@@ -144,7 +146,7 @@ impl ZeroCopyPipeWireEncoder {
                     "pipewiresrc",
                     &src_arg,
                     "do-timestamp=true",
-                    "keepalive-time=1000",
+                    "keepalive-time=50",
                     "!",
                     "videoconvert",
                     "!",
@@ -157,9 +159,9 @@ impl ZeroCopyPipeWireEncoder {
                     "rc-mode=cbr",
                     "zerolatency=true",
                     &bitrate_arg,
-                    &format!("gop-size={fps_clamped}"),
+                    &format!("gop-size={keyint}"),
                     "!",
-                    "video/x-h264,stream-format=byte-stream,alignment=au",
+                    "video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au",
                     "!",
                     "h264parse",
                     "config-interval=-1",
@@ -199,7 +201,7 @@ impl ZeroCopyPipeWireEncoder {
                 let mut err = String::new();
                 let _ = stderr.read_to_string(&mut err);
                 if !err.trim().is_empty() {
-                    debug!("zero-copy gst stderr: {}", err.trim());
+                    warn!("zero-copy gst stderr: {}", err.trim());
                 }
             });
         }
@@ -247,6 +249,10 @@ impl ZeroCopyPipeWireEncoder {
 
     pub fn recv_packet_timeout(&self, timeout: Duration) -> Option<EncodedPacket> {
         self.packet_rx.recv_timeout(timeout).ok()
+    }
+
+    pub fn has_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
     }
 }
 

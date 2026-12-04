@@ -4185,6 +4185,8 @@ dependencies = [
  "eframe",
  "egui",
  "hostname",
+ "serde",
+ "serde_json",
  "sharedesk-codec",
  "sharedesk-net",
  "sharedesk-proto",

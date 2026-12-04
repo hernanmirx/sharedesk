@@ -21,6 +21,8 @@ eframe = { version = "0.29", default-features = false, features = [
 ] }
 egui = "0.29"
 hostname = "0.4"
+serde.workspace = true
+serde_json.workspace = true
 sharedesk-codec.workspace = true
 sharedesk-net.workspace = true
 sharedesk-proto.workspace = true

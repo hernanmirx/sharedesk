@@ -19,6 +19,10 @@ use crate::{CaptureError, CapturedFrame, ScreenCapturer};
 #[derive(Debug, Clone)]
 pub struct PortalPipeWireStream {
     pub node_id: u32,
+    /// Scaled capture resolution (`<= max_width x max_height`, even dimensions).
+    pub capture_width: u32,
+    pub capture_height: u32,
+    /// True logical compositor display geometry (`x, y, width, height`) for accurate pointer mapping.
     pub display: DisplayInfo,
 }
 
@@ -119,8 +123,8 @@ impl WaylandPortalCapturer {
         let mut capturer = Self {
             portal,
             active_display: 0,
-            width: first.display.width,
-            height: first.display.height,
+            width: first.capture_width,
+            height: first.capture_height,
             latest_frame: Arc::new(Mutex::new(None)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             child: None,
@@ -141,8 +145,8 @@ impl WaylandPortalCapturer {
 
     fn spawn_gst_reader(&mut self, stream: &PortalPipeWireStream) -> Result<(), CaptureError> {
         self.stop_gst_reader();
-        let width = stream.display.width;
-        let height = stream.display.height;
+        let width = stream.capture_width;
+        let height = stream.capture_height;
         self.width = width;
         self.height = height;
         self.stop_flag = Arc::new(AtomicBool::new(false));
@@ -163,7 +167,7 @@ impl WaylandPortalCapturer {
                 "pipewiresrc",
                 &format!("path={}", stream.node_id),
                 "do-timestamp=true",
-                "keepalive-time=1000",
+                "keepalive-time=50",
                 "!",
                 "videoconvert",
                 "!",
@@ -290,6 +294,145 @@ fn restore_token_path() -> PathBuf {
     }
 }
 
+/// Delete the saved Wayland portal restore token so the next connection re-opens
+/// the compositor screen selector (allowing the user to authorize multiple monitors).
+pub fn clear_restore_token() -> std::io::Result<()> {
+    let path = restore_token_path();
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Query the full virtual desktop bounding box `(min_x, min_y, total_w, total_h)` across
+/// ALL enabled physical monitors on Linux (KDE `kscreen-doctor` or `xrandr`), so absolute
+/// `uinput` pointer coordinates map accurately onto the active monitor even if only 1 monitor
+/// was shared via the Wayland portal.
+pub fn query_linux_virtual_desktop_bounds() -> Option<(i32, i32, u32, u32)> {
+    if let Some(bounds) = parse_kscreen_doctor_bounds() {
+        return Some(bounds);
+    }
+    parse_xrandr_bounds()
+}
+
+fn parse_kscreen_doctor_bounds() -> Option<(i32, i32, u32, u32)> {
+    let out = Command::new("kscreen-doctor")
+        .arg("-o")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let mut enabled = true;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Output:") {
+            enabled = true;
+        } else if trimmed == "disabled" {
+            enabled = false;
+        } else if enabled && trimmed.starts_with("Geometry:") {
+            // Format: "Geometry: 1920,0 1920x1080"
+            let parts: Vec<&str> = trimmed
+                .trim_start_matches("Geometry:")
+                .split_whitespace()
+                .collect();
+            if parts.len() >= 2 {
+                let mut pos = parts[0].split(',');
+                let mut dim = parts[1].split('x');
+                if let (Some(xs), Some(ys), Some(ws), Some(hs)) =
+                    (pos.next(), pos.next(), dim.next(), dim.next())
+                {
+                    if let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+                        xs.parse::<i32>(),
+                        ys.parse::<i32>(),
+                        ws.parse::<i32>(),
+                        hs.parse::<i32>(),
+                    ) {
+                        if w > 0 && h > 0 {
+                            rects.push((x, y, x + w, y + h));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    union_rects(&rects)
+}
+
+fn parse_xrandr_bounds() -> Option<(i32, i32, u32, u32)> {
+    let out = Command::new("xrandr")
+        .arg("--query")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for line in text.lines() {
+        if !line.contains(" connected") {
+            continue;
+        }
+        for tok in line.split_whitespace() {
+            // Match WxH+X+Y (e.g. 1920x1080+1920+0)
+            if let Some((dim, rest)) = tok.split_once('+') {
+                if let (Some((ws, hs)), Some((xs, ys))) = (dim.split_once('x'), rest.split_once('+'))
+                {
+                    if let (Ok(w), Ok(h), Ok(x), Ok(y)) = (
+                        ws.parse::<i32>(),
+                        hs.parse::<i32>(),
+                        xs.parse::<i32>(),
+                        ys.parse::<i32>(),
+                    ) {
+                        if w > 0 && h > 0 {
+                            rects.push((x, y, x + w, y + h));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    union_rects(&rects)
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ch.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn union_rects(rects: &[(i32, i32, i32, i32)]) -> Option<(i32, i32, u32, u32)> {
+    if rects.is_empty() {
+        return None;
+    }
+    let min_x = rects.iter().map(|r| r.0).min()?;
+    let min_y = rects.iter().map(|r| r.1).min()?;
+    let max_x = rects.iter().map(|r| r.2).max()?;
+    let max_y = rects.iter().map(|r| r.3).max()?;
+    let w = (max_x - min_x).max(1) as u32;
+    let h = (max_y - min_y).max(1) as u32;
+    Some((min_x, min_y, w, h))
+}
+
 async fn open_portal_screencast(
     max_width: u32,
     max_height: u32,
@@ -304,15 +447,39 @@ async fn open_portal_screencast(
         .await
         .map_err(|e| format!("xdg-desktop-portal ScreenCast unavailable: {e}"))?;
 
-    let session = proxy
-        .create_session()
-        .await
-        .map_err(|e| format!("ScreenCast create_session failed: {e}"))?;
-
     let saved_token = std::fs::read_to_string(restore_token_path())
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    let attempt = run_portal_screencast_once(&proxy, saved_token.as_deref(), max_width, max_height).await;
+    match attempt {
+        Ok(res) => Ok(res),
+        Err(err) if saved_token.is_some() => {
+            warn!("saved Wayland restore token failed ({err}); clearing token and retrying portal");
+            let _ = std::fs::remove_file(restore_token_path());
+            run_portal_screencast_once(&proxy, None, max_width, max_height).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn run_portal_screencast_once(
+    proxy: &Screencast<'static>,
+    restore_token: Option<&str>,
+    max_width: u32,
+    max_height: u32,
+) -> Result<
+    (
+        ashpd::desktop::Session<'static, Screencast<'static>>,
+        Vec<PortalPipeWireStream>,
+    ),
+    String,
+> {
+    let session = proxy
+        .create_session()
+        .await
+        .map_err(|e| format!("ScreenCast create_session failed: {e}"))?;
 
     proxy
         .select_sources(
@@ -320,7 +487,7 @@ async fn open_portal_screencast(
             CursorMode::Embedded,
             SourceType::Monitor.into(),
             true, // allow sharing multiple monitors
-            saved_token.as_deref(),
+            restore_token,
             PersistMode::ExplicitlyRevoked,
         )
         .await
@@ -351,14 +518,16 @@ async fn open_portal_screencast(
         let (x, y) = s.position().unwrap_or((0, 0));
         streams.push(PortalPipeWireStream {
             node_id: s.pipe_wire_node_id(),
+            capture_width: w,
+            capture_height: h,
             display: DisplayInfo {
                 index: idx,
                 name: format!("Wayland Monitor {}", idx + 1),
-                width: w,
-                height: h,
+                width: src_w,
+                height: src_h,
                 x,
                 y,
-                is_primary: idx == 0,
+                is_primary: (x == 0 && y == 0) || idx == 0,
             },
         });
     }

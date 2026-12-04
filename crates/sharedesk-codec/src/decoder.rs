@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -7,7 +7,7 @@ use std::time::Duration;
 use sharedesk_proto::VideoCodec;
 use tracing::{debug, warn};
 
-use crate::CodecError;
+use crate::{ffmpeg_command, CodecError};
 
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {
@@ -29,7 +29,9 @@ pub struct LowLatencyDecoder {
 
 impl LowLatencyDecoder {
     pub fn start(codec: VideoCodec, width: u32, height: u32) -> Result<Self, CodecError> {
-        Self::start_with_hwaccel(codec, width, height, true)
+        // Software H.264 decoding with low_delay is <2% CPU and avoids driver-specific
+        // -hwaccel auto failures on raw Annex-B pipes across Windows/Linux GPUs.
+        Self::start_with_hwaccel(codec, width, height, false)
     }
 
     pub fn start_with_hwaccel(
@@ -45,7 +47,7 @@ impl LowLatencyDecoder {
         };
         let scale_filter = format!("scale={width}:{height}:flags=fast_bilinear");
 
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = ffmpeg_command();
         cmd.args(["-hide_banner", "-loglevel", "error"]);
         if prefer_hwaccel {
             cmd.args(["-hwaccel", "auto"]);
@@ -193,6 +195,8 @@ mod tests {
         let cfg = EncoderConfig {
             width: 320,
             height: 240,
+            out_width: None,
+            out_height: None,
             fps: 30,
             bitrate_kbps: 2000,
             codec: VideoCodec::H264,

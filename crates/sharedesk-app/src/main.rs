@@ -1,3 +1,4 @@
+mod config;
 mod engine;
 mod keymap;
 mod ui;
@@ -11,15 +12,16 @@ use tracing_subscriber::EnvFilter;
 
 use sharedesk_proto::{generate_temporary_password, hash_access_secret, DeviceIdentity};
 
+use crate::config::AppConfig;
 use crate::engine::{EngineConfig, EngineHandle};
 use crate::ui::ShareDeskApp;
 
 #[derive(Debug, Parser)]
 #[command(name = "sharedesk", about = "ShareDesk Low-Latency Cross-Platform Remote Desktop")]
 struct Args {
-    /// ShareDesk signaling & account server URL.
-    #[arg(long, default_value = "http://127.0.0.1:8443")]
-    server: String,
+    /// ShareDesk signaling & account server URL (overrides saved config.json; default: https://sharedesk.mirx.com.ar).
+    #[arg(long)]
+    server: Option<String>,
 
     /// Custom path to identity.json (useful to run multiple instances on one machine).
     #[arg(long)]
@@ -38,11 +40,11 @@ struct Args {
     password: Option<String>,
 }
 
-fn default_identity_path() -> PathBuf {
+fn default_config_dir() -> PathBuf {
     if let Some(dirs) = ProjectDirs::from("io", "sharedesk", "ShareDesk") {
-        dirs.config_dir().join("identity.json")
+        dirs.config_dir().to_path_buf()
     } else {
-        PathBuf::from(".sharedesk/identity.json")
+        PathBuf::from(".sharedesk")
     }
 }
 
@@ -54,7 +56,25 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let identity_path = args.identity.unwrap_or_else(default_identity_path);
+    let cfg_dir = default_config_dir();
+    let config_path = cfg_dir.join("config.json");
+    let mut app_cfg = AppConfig::load_or_default(&config_path);
+    let server_url = match args.server {
+        Some(url) => {
+            let trimmed = url.trim().to_string();
+            app_cfg.server_url = trimmed.clone();
+            app_cfg.save(&config_path);
+            trimmed
+        }
+        None => {
+            if !config_path.exists() {
+                app_cfg.save(&config_path);
+            }
+            app_cfg.server_url
+        }
+    };
+
+    let identity_path = args.identity.unwrap_or_else(|| cfg_dir.join("identity.json"));
     let mut identity = DeviceIdentity::load_or_create(&identity_path)?;
 
     let temp_password = args
@@ -72,7 +92,7 @@ fn main() -> anyhow::Result<()> {
 
     info!(
         device_id = %local_id,
-        server = %args.server,
+        server = %server_url,
         identity = %identity_path.display(),
         "starting ShareDesk"
     );
@@ -81,7 +101,7 @@ fn main() -> anyhow::Result<()> {
         println!("ShareDesk Headless Host");
         println!("  Device ID : {}", local_id.formatted());
         println!("  Password  : {}", temp_password);
-        println!("  Server    : {}", args.server);
+        println!("  Server    : {}", server_url);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -97,7 +117,8 @@ fn main() -> anyhow::Result<()> {
             });
             engine::run_engine_loop(
                 EngineConfig {
-                    server_url: args.server,
+                    server_url,
+                    config_path,
                     identity,
                     identity_path,
                     temp_password,
@@ -112,17 +133,26 @@ fn main() -> anyhow::Result<()> {
     }
 
     let engine = EngineHandle::spawn(EngineConfig {
-        server_url: args.server.clone(),
+        server_url: server_url.clone(),
+        config_path,
         identity,
         identity_path,
         temp_password: temp_password.clone(),
         force_synthetic: args.synthetic,
     });
 
+    let app_icon = egui::IconData {
+        rgba: include_bytes!("../assets/icon_128.rgba").to_vec(),
+        width: 128,
+        height: 128,
+    };
+
     let native_options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("ShareDesk — {}", local_id.formatted()))
+            .with_app_id("sharedesk")
+            .with_icon(std::sync::Arc::new(app_icon))
             .with_inner_size([1060.0, 700.0])
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
@@ -138,7 +168,7 @@ fn main() -> anyhow::Result<()> {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             Ok(Box::new(ShareDeskApp::new(
                 engine,
-                args.server,
+                server_url,
                 local_id,
                 temp_password,
                 has_unattended,

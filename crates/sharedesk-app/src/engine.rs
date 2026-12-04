@@ -83,6 +83,7 @@ pub enum EngineEvent {
 
 pub struct EngineConfig {
     pub server_url: String,
+    pub config_path: PathBuf,
     pub identity: DeviceIdentity,
     pub identity_path: PathBuf,
     pub temp_password: String,
@@ -167,7 +168,11 @@ pub async fn run_engine_loop(
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     UiCommand::ConnectServer { server_url } => {
-                        cfg.server_url = server_url;
+                        cfg.server_url = server_url.trim().to_string();
+                        crate::config::AppConfig {
+                            server_url: cfg.server_url.clone(),
+                        }
+                        .save(&cfg.config_path);
                         connect_signaling(
                             &cfg.server_url,
                             &cfg.identity,
@@ -524,7 +529,7 @@ async fn connect_signaling(
             *sig_handle = None;
             *sig_events = None;
             let _ = evt_tx.send(EngineEvent::ServerError(format!(
-                "No se pudo conectar al servidor ({server_url}): {err}"
+                "No se pudo conectar al servidor ({server_url}): {err:#}"
             )));
         }
     }

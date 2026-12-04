@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ShareDesk
+Comment=Escritorio remoto de baja latencia WebRTC
+Exec=sharedesk
+Icon=sharedesk
+Terminal=false
+Categories=Network;RemoteAccess;Utility;
+StartupWMClass=sharedesk
+

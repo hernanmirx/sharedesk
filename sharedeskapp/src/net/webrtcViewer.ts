@@ -1,0 +1,620 @@
+import {
+  MediaStream,
+  RTCIceCandidate,
+  RTCPeerConnection,
+  RTCSessionDescription,
+} from 'react-native-webrtc';
+import {
+  DataChannelMessage,
+  DisplayInfo,
+  HostTelemetry,
+  IceServerConfig,
+  KeyCode,
+  MouseButton,
+  StreamQuality,
+} from '../protocol/types';
+import { SignalingClient } from './signaling';
+
+export interface ViewerHudStats {
+  connectionState: string;
+  iceState: string;
+  dataChannelOpen: boolean;
+  rttMs: number;
+  decodeFps: number;
+  rxKbps: number;
+  videoPacketsReceived: number;
+  framesDecoded: number;
+  hostTelemetry: HostTelemetry | null;
+}
+
+export interface ViewerCallbacks {
+  onStreamReady: (streamUrl: string | null) => void;
+  onStatsUpdate: (stats: ViewerHudStats) => void;
+  onDisplaysUpdate: (displays: DisplayInfo[], activeDisplay: number) => void;
+  onRemoteClipboard: (text: string) => void;
+  onClosed: (reason: string) => void;
+}
+
+interface QueuedIceCandidate {
+  candidate: string;
+  sdpMid: string | null;
+  sdpMLineIndex: number | null;
+}
+
+interface RtcIceServerInit {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+// Generic minimal DataChannel shape compatible with react-native-webrtc v124
+interface ControlDataChannelLike {
+  label: string;
+  readyState: string;
+  send: (data: string) => void;
+  close: () => void;
+  addEventListener: (event: string, cb: (ev: any) => void) => void;
+}
+
+const DEFAULT_STUN: RtcIceServerInit[] = [
+  { urls: ['stun:stun.l.google.com:19302'] },
+];
+
+function toRtcIceServers(servers: IceServerConfig[]): RtcIceServerInit[] {
+  const mapped: RtcIceServerInit[] = [];
+  for (const s of servers) {
+    if (!s.urls || s.urls.length === 0) continue;
+    const entry: RtcIceServerInit = { urls: s.urls };
+    if (s.username) entry.username = s.username;
+    if (s.credential) entry.credential = s.credential;
+    mapped.push(entry);
+  }
+  return mapped.length > 0 ? mapped : DEFAULT_STUN;
+}
+
+function nowMicros(): number {
+  return Math.round(Date.now() * 1000);
+}
+
+/**
+ * WebRTC Viewer session implementing ShareDesk MOBILE_PROTOCOL.md:
+ * - Receives H.264 hardware-decoded video + Opus 48 kHz audio tracks
+ * - Negotiates `sharedesk-control` DataChannel in JSON text mode
+ * - Computes live RTT via Ping/Pong + inbound RTP stats
+ * - Injects mouse, scroll, keyboard, display switch, and clipboard messages
+ */
+export class WebRtcViewerSession {
+  readonly sessionId: string;
+  private readonly signaling: SignalingClient;
+  private readonly callbacks: ViewerCallbacks;
+  private readonly pc: RTCPeerConnection;
+
+  private videoStream: MediaStream | null = null;
+  private audioTracks: any[] = [];
+  private controlDc: ControlDataChannelLike | null = null;
+  private remoteDescSet = false;
+  private pendingIce: QueuedIceCandidate[] = [];
+  private closed = false;
+  private audioMuted = false;
+
+  private pingSeq = 1;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private lastVideoBytes = 0;
+  private lastStatsTs = 0;
+
+  private displays: DisplayInfo[] = [];
+  private activeDisplay = 0;
+  private stats: ViewerHudStats = {
+    connectionState: 'connecting',
+    iceState: 'new',
+    dataChannelOpen: false,
+    rttMs: 0,
+    decodeFps: 0,
+    rxKbps: 0,
+    videoPacketsReceived: 0,
+    framesDecoded: 0,
+    hostTelemetry: null,
+  };
+
+  constructor(params: {
+    sessionId: string;
+    iceServers: IceServerConfig[];
+    signaling: SignalingClient;
+    callbacks: ViewerCallbacks;
+    initialMuted?: boolean;
+  }) {
+    this.sessionId = params.sessionId;
+    this.signaling = params.signaling;
+    this.callbacks = params.callbacks;
+    this.audioMuted = params.initialMuted ?? false;
+
+    const rtcIceServers = toRtcIceServers(params.iceServers);
+    this.pc = new RTCPeerConnection({
+      iceServers: rtcIceServers,
+    } as any);
+
+    this.attachPeerListeners();
+    this.emitStats();
+  }
+
+  private attachPeerListeners(): void {
+    const pcAny = this.pc as any;
+
+    pcAny.addEventListener('icecandidate', (event: any) => {
+      if (this.closed || !event?.candidate) return;
+      const c = event.candidate;
+      if (!c.candidate) return;
+      this.signaling.sendIceCandidate(
+        this.sessionId,
+        c.candidate,
+        c.sdpMid ?? null,
+        typeof c.sdpMLineIndex === 'number' ? c.sdpMLineIndex : null,
+      );
+    });
+
+    pcAny.addEventListener('iceconnectionstatechange', () => {
+      if (this.closed) return;
+      this.stats = {
+        ...this.stats,
+        iceState: String((this.pc as any).iceConnectionState ?? 'unknown'),
+      };
+      this.emitStats();
+    });
+
+    pcAny.addEventListener('connectionstatechange', () => {
+      if (this.closed) return;
+      const state = String((this.pc as any).connectionState ?? 'unknown');
+      const ice = String((this.pc as any).iceConnectionState ?? 'unknown');
+      console.log(`[ShareDesk] PeerConnection state=${state} ice=${ice}`);
+      this.stats = {
+        ...this.stats,
+        connectionState: state,
+        iceState: ice,
+      };
+      this.emitStats();
+
+      if (state === 'failed' || state === 'closed') {
+        this.close(`Conexión WebRTC ${state} (ICE: ${ice})`);
+      }
+    });
+
+    pcAny.addEventListener('track', (event: any) => {
+      if (this.closed) return;
+      const track = event?.track;
+      if (!track) return;
+
+      if (track.kind === 'audio') {
+        track.enabled = !this.audioMuted;
+        if (!this.audioTracks.includes(track)) {
+          this.audioTracks.push(track);
+        }
+        return;
+      }
+
+      if (track.kind === 'video') {
+        track.enabled = true;
+        // Always wrap the video track in its own fresh MediaStream so Android's
+        // WebRTCView never caches an audio-only streamURL with videoTrack=null.
+        if (this.videoStream) {
+          try {
+            this.videoStream.release(false);
+          } catch {
+            // ignore
+          }
+        }
+        const stream = new MediaStream([track]);
+        this.videoStream = stream;
+        this.callbacks.onStreamReady(stream.toURL());
+      }
+    });
+
+    pcAny.addEventListener('datachannel', (event: any) => {
+      if (this.closed) return;
+      const dc = event?.channel as ControlDataChannelLike | undefined;
+      if (!dc) return;
+
+      if (dc.label !== 'sharedesk-control') {
+        return;
+      }
+
+      this.attachControlDataChannel(dc);
+    });
+  }
+
+  private attachControlDataChannel(dc: ControlDataChannelLike): void {
+    this.controlDc = dc;
+
+    const handleOpen = () => {
+      if (this.closed) return;
+      this.stats = { ...this.stats, dataChannelOpen: true };
+      this.emitStats();
+
+      // Protocol requirement: send first Ping immediately in JSON text so the Host
+      // auto-detects JSON mode and replies with Pong/Telemetry/DisplayList in JSON.
+      this.sendPing();
+      this.sendRequestKeyframe();
+      this.startTimers();
+    };
+
+    dc.addEventListener('open', handleOpen);
+
+    dc.addEventListener('close', () => {
+      if (this.closed) return;
+      this.stats = { ...this.stats, dataChannelOpen: false };
+      this.emitStats();
+    });
+
+    dc.addEventListener('message', (event: any) => {
+      if (this.closed) return;
+      if (typeof event?.data !== 'string') return;
+      this.handleControlMessage(event.data);
+    });
+
+    if (dc.readyState === 'open') {
+      handleOpen();
+    }
+  }
+
+  private handleControlMessage(rawText: string): void {
+    let msg: DataChannelMessage;
+    try {
+      msg = JSON.parse(rawText) as DataChannelMessage;
+    } catch {
+      return;
+    }
+    if (typeof msg !== 'object' || msg === null) return;
+
+    if ('Pong' in msg) {
+      const now = nowMicros();
+      const sent = msg.Pong.client_time_us;
+      if (now >= sent) {
+        const rttMs = (now - sent) / 1000;
+        this.stats = { ...this.stats, rttMs };
+        this.emitStats();
+      }
+      return;
+    }
+
+    if ('Telemetry' in msg) {
+      const tele = msg.Telemetry;
+      this.activeDisplay = tele.active_display ?? this.activeDisplay;
+      this.stats = { ...this.stats, hostTelemetry: tele };
+      this.emitStats();
+      if (this.displays.length > 0) {
+        this.callbacks.onDisplaysUpdate(this.displays, this.activeDisplay);
+      }
+      return;
+    }
+
+    if ('DisplayList' in msg) {
+      this.displays = msg.DisplayList;
+      this.callbacks.onDisplaysUpdate(this.displays, this.activeDisplay);
+      return;
+    }
+
+    if ('ActiveDisplay' in msg) {
+      this.activeDisplay = msg.ActiveDisplay;
+      this.callbacks.onDisplaysUpdate(this.displays, this.activeDisplay);
+      return;
+    }
+
+    if ('ClipboardText' in msg) {
+      this.callbacks.onRemoteClipboard(msg.ClipboardText);
+    }
+  }
+
+  async handleRemoteOffer(sdp: string): Promise<void> {
+    if (this.closed) return;
+
+    await this.pc.setRemoteDescription(
+      new RTCSessionDescription({ type: 'offer', sdp }) as any,
+    );
+    this.remoteDescSet = true;
+
+    // Drain any ICE candidates received before the SDP offer finished applying
+    const queued = this.pendingIce.splice(0, this.pendingIce.length);
+    for (const item of queued) {
+      try {
+        await this.pc.addIceCandidate(
+          new RTCIceCandidate({
+            candidate: item.candidate,
+            sdpMid: item.sdpMid ?? undefined,
+            sdpMLineIndex: item.sdpMLineIndex ?? undefined,
+          }) as any,
+        );
+      } catch {
+        // Ignore stale candidates
+      }
+    }
+
+    const answer = await this.pc.createAnswer();
+    await this.pc.setLocalDescription(answer as any);
+
+    const answerSdp = (answer as { sdp?: string })?.sdp;
+    if (answerSdp) {
+      this.signaling.sendSdpAnswer(this.sessionId, answerSdp);
+    }
+  }
+
+  async addRemoteIceCandidate(
+    candidate: string,
+    sdpMid: string | null,
+    sdpMLineIndex: number | null,
+  ): Promise<void> {
+    if (this.closed || !candidate) return;
+    if (!this.remoteDescSet) {
+      this.pendingIce.push({ candidate, sdpMid, sdpMLineIndex });
+      return;
+    }
+    try {
+      await this.pc.addIceCandidate(
+        new RTCIceCandidate({
+          candidate,
+          sdpMid: sdpMid ?? undefined,
+          sdpMLineIndex: sdpMLineIndex ?? undefined,
+        }) as any,
+      );
+    } catch {
+      // Non-fatal ICE error
+    }
+  }
+
+  setAudioMuted(muted: boolean): void {
+    this.audioMuted = muted;
+    this.applyAudioMute();
+  }
+
+  private applyAudioMute(): void {
+    for (const track of this.audioTracks) {
+      try {
+        track.enabled = !this.audioMuted;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Control DataChannel JSON senders
+  // -------------------------------------------------------------------------
+
+  sendControl(msg: DataChannelMessage): boolean {
+    if (this.closed || !this.controlDc || this.controlDc.readyState !== 'open') {
+      return false;
+    }
+    try {
+      this.controlDc.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  sendPing(): void {
+    this.sendControl({
+      Ping: {
+        seq: this.pingSeq++,
+        client_time_us: nowMicros(),
+      },
+    });
+  }
+
+  sendMouseMoveAbs(x: number, y: number): void {
+    const cx = Math.max(0, Math.min(1, x));
+    const cy = Math.max(0, Math.min(1, y));
+    this.sendControl({
+      Input: {
+        MouseMoveAbs: { x: cx, y: cy },
+      },
+    });
+  }
+
+  sendMouseMoveRel(dx: number, dy: number): void {
+    const rx = Math.round(dx);
+    const ry = Math.round(dy);
+    if (rx === 0 && ry === 0) return;
+    this.sendControl({
+      Input: {
+        MouseMoveRel: { dx: rx, dy: ry },
+      },
+    });
+  }
+
+  sendMouseButton(button: MouseButton, pressed: boolean): void {
+    this.sendControl({
+      Input: {
+        MouseButton: { button, pressed },
+      },
+    });
+  }
+
+  sendMouseClick(button: MouseButton): void {
+    this.sendMouseButton(button, true);
+    setTimeout(() => {
+      if (!this.closed) {
+        this.sendMouseButton(button, false);
+      }
+    }, 28);
+  }
+
+  /**
+   * Move pointer to normalized coordinates `(x, y)` and wait briefly so Wayland/Windows
+   * updates hover/focus before pressing and releasing the mouse button.
+   */
+  sendMouseClickAt(x: number, y: number, button: MouseButton): void {
+    this.sendMouseMoveAbs(x, y);
+    setTimeout(() => {
+      if (!this.closed) {
+        this.sendMouseClick(button);
+      }
+    }, 20);
+  }
+
+  sendMouseWheel(dx: number, dy: number): void {
+    const rx = Math.round(dx);
+    const ry = Math.round(dy);
+    if (rx === 0 && ry === 0) return;
+    this.sendControl({
+      Input: {
+        MouseWheel: { dx: rx, dy: ry },
+      },
+    });
+  }
+
+  sendKey(code: KeyCode, pressed: boolean): void {
+    this.sendControl({
+      Input: {
+        Key: { code, pressed },
+      },
+    });
+  }
+
+  sendKeyTap(code: KeyCode): void {
+    this.sendKey(code, true);
+    this.sendKey(code, false);
+  }
+
+  sendKeyCombo(codes: KeyCode[]): void {
+    for (const code of codes) {
+      this.sendKey(code, true);
+    }
+    for (let i = codes.length - 1; i >= 0; i--) {
+      this.sendKey(codes[i]!, false);
+    }
+  }
+
+  sendReleaseAllKeys(): void {
+    this.sendControl({ Input: 'ReleaseAllKeys' });
+  }
+
+  sendSelectDisplay(index: number): void {
+    this.sendControl({ SelectDisplay: index });
+  }
+
+  sendClipboardText(text: string): void {
+    this.sendControl({ ClipboardText: text });
+  }
+
+  sendRequestKeyframe(): void {
+    this.sendControl('RequestKeyframe');
+  }
+
+  sendUpdateQuality(quality: StreamQuality): void {
+    this.sendControl({ UpdateQuality: quality });
+  }
+
+  // -------------------------------------------------------------------------
+  // Periodic RTT Ping & Inbound WebRTC RTP Stats
+  // -------------------------------------------------------------------------
+
+  private startTimers(): void {
+    this.stopTimers();
+
+    this.pingTimer = setInterval(() => {
+      this.sendPing();
+    }, 1000);
+
+    this.statsTimer = setInterval(() => {
+      void this.pollInboundStats();
+    }, 1000);
+  }
+
+  private stopTimers(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.statsTimer) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
+  }
+
+  private async pollInboundStats(): Promise<void> {
+    if (this.closed) return;
+    try {
+      const report: any = await (this.pc as any).getStats();
+      if (!report) return;
+
+      const entries: any[] =
+        typeof report.values === 'function'
+          ? Array.from(report.values())
+          : Object.values(report);
+
+      for (const item of entries) {
+        if (item?.type === 'inbound-rtp' && (item.kind === 'video' || item.mediaType === 'video')) {
+          const fps =
+            typeof item.framesPerSecond === 'number'
+              ? item.framesPerSecond
+              : this.stats.decodeFps;
+          const bytes =
+            typeof item.bytesReceived === 'number' ? item.bytesReceived : 0;
+          const packetsReceived =
+            typeof item.packetsReceived === 'number'
+              ? item.packetsReceived
+              : this.stats.videoPacketsReceived;
+          const framesDecoded =
+            typeof item.framesDecoded === 'number'
+              ? item.framesDecoded
+              : this.stats.framesDecoded;
+          const now = Date.now();
+          let rxKbps = this.stats.rxKbps;
+          if (this.lastStatsTs > 0 && bytes >= this.lastVideoBytes) {
+            const dtSec = Math.max((now - this.lastStatsTs) / 1000, 0.2);
+            rxKbps = ((bytes - this.lastVideoBytes) * 8) / 1000 / dtSec;
+          }
+          this.lastVideoBytes = bytes;
+          this.lastStatsTs = now;
+
+          this.stats = {
+            ...this.stats,
+            decodeFps: fps,
+            rxKbps,
+            videoPacketsReceived: packetsReceived,
+            framesDecoded,
+          };
+          this.emitStats();
+          break;
+        }
+      }
+    } catch {
+      // Ignore stats polling errors
+    }
+  }
+
+  private emitStats(): void {
+    this.callbacks.onStatsUpdate({ ...this.stats });
+  }
+
+  close(reason: string = 'viewer disconnected'): void {
+    if (this.closed) return;
+    this.sendReleaseAllKeys();
+    this.closed = true;
+    this.stopTimers();
+
+    try {
+      this.controlDc?.close();
+    } catch {
+      // ignore
+    }
+    this.controlDc = null;
+
+    try {
+      this.pc.close();
+    } catch {
+      // ignore
+    }
+
+    try {
+      this.videoStream?.release(false);
+    } catch {
+      // ignore
+    }
+    this.videoStream = null;
+    this.audioTracks = [];
+    this.callbacks.onStreamReady(null);
+    this.callbacks.onClosed(reason);
+  }
+}
+

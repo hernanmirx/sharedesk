@@ -38,11 +38,14 @@ use crate::webrtc_host::to_rtc_ice_servers;
 #[derive(Debug, Clone, Default)]
 pub struct ViewerStats {
     pub connection_state: String,
+    pub ice_state: String,
     pub decode_fps: f32,
     pub rtt_ms: f32,
     pub rx_kbps: f32,
+    pub rtp_video_packets: u64,
     pub frames_received: u64,
     pub audio_packets_received: u64,
+    pub last_error: Option<String>,
     pub host_telemetry: HostTelemetry,
 }
 
@@ -78,6 +81,8 @@ pub struct ViewerSession {
     stop_flag: Arc<AtomicBool>,
     mute_audio: Arc<AtomicBool>,
     signaling: SignalingHandle,
+    remote_desc_set: Arc<AtomicBool>,
+    pending_ice: Arc<Mutex<Vec<RTCIceCandidateInit>>>,
 }
 
 impl ViewerSession {
@@ -121,6 +126,7 @@ impl ViewerSession {
         let shared = Arc::new(Mutex::new(ViewerSharedState {
             stats: ViewerStats {
                 connection_state: "Connecting".into(),
+                ice_state: "New".into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -151,7 +157,19 @@ impl ViewerSession {
             }));
         }
 
-        // Track connection state in HUD
+        // Track ICE & peer connection state in HUD
+        {
+            let shared_c = Arc::clone(&shared);
+            pc.on_ice_connection_state_change(Box::new(move |ice_state| {
+                let shared_c = Arc::clone(&shared_c);
+                Box::pin(async move {
+                    info!(%session_id, ?ice_state, "viewer ICE state changed");
+                    if let Ok(mut s) = shared_c.lock() {
+                        s.stats.ice_state = format!("{ice_state:?}");
+                    }
+                })
+            }));
+        }
         {
             let shared_c = Arc::clone(&shared);
             let stop_c = Arc::clone(&stop_flag);
@@ -340,6 +358,9 @@ impl ViewerSession {
                             break;
                         };
                         window_bytes += rtp_pkt.payload.len();
+                        if let Ok(mut st) = shared_c.lock() {
+                            st.stats.rtp_video_packets += 1;
+                        }
 
                         // Sync decoder resolution with HostTelemetry if reported
                         let desired_dims = shared_c
@@ -362,9 +383,20 @@ impl ViewerSession {
                                 active_dims.0,
                                 active_dims.1,
                             ) {
-                                Ok(d) => decoder = Some(d),
+                                Ok(d) => {
+                                    decoder = Some(d);
+                                    if let Ok(mut st) = shared_c.lock() {
+                                        st.stats.last_error = None;
+                                    }
+                                }
                                 Err(err) => {
-                                    warn!("failed to start viewer H.264 decoder: {err}");
+                                    let msg = format!(
+                                        "No se pudo iniciar FFmpeg para decodificar H.264 ({err}). Instala FFmpeg o coloca ffmpeg.exe junto a sharedesk.exe."
+                                    );
+                                    warn!("{msg}");
+                                    if let Ok(mut st) = shared_c.lock() {
+                                        st.stats.last_error = Some(msg);
+                                    }
                                     break;
                                 }
                             }
@@ -416,6 +448,8 @@ impl ViewerSession {
             stop_flag,
             mute_audio,
             signaling,
+            remote_desc_set: Arc::new(AtomicBool::new(false)),
+            pending_ice: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -454,13 +488,21 @@ impl ViewerSession {
     pub async fn handle_offer(&self, offer_sdp: String) -> Result<()> {
         let offer = RTCSessionDescription::offer(offer_sdp)?;
         self.pc.set_remote_description(offer).await?;
+        self.remote_desc_set.store(true, Ordering::SeqCst);
+        let queued: Vec<RTCIceCandidateInit> = {
+            let mut q = self.pending_ice.lock().unwrap();
+            std::mem::take(&mut *q)
+        };
+        for cand in queued {
+            let _ = self.pc.add_ice_candidate(cand).await;
+        }
         let answer = self.pc.create_answer(None).await?;
         let answer_sdp = answer.sdp.clone();
-        self.pc.set_local_description(answer).await?;
         self.signaling.send(ClientToServer::SdpAnswer {
             session_id: self.session_id,
             sdp: answer_sdp,
         })?;
+        self.pc.set_local_description(answer).await?;
         Ok(())
     }
 
@@ -470,14 +512,17 @@ impl ViewerSession {
         sdp_mid: Option<String>,
         sdp_mline_index: Option<u16>,
     ) -> Result<()> {
-        self.pc
-            .add_ice_candidate(RTCIceCandidateInit {
-                candidate,
-                sdp_mid,
-                sdp_mline_index,
-                username_fragment: None,
-            })
-            .await?;
+        let init = RTCIceCandidateInit {
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+            username_fragment: None,
+        };
+        if !self.remote_desc_set.load(Ordering::SeqCst) {
+            self.pending_ice.lock().unwrap().push(init);
+            return Ok(());
+        }
+        self.pc.add_ice_candidate(init).await?;
         Ok(())
     }
 

@@ -28,18 +28,103 @@ use webrtc::track::track_local::TrackLocal;
 
 use sharedesk_audio::{create_default_audio_capturer, LowLatencyOpusEncoder, AUDIO_FRAME_MS};
 use sharedesk_capture::create_default_capturer;
-use sharedesk_codec::{
-    probe_zero_copy_gpu, EncoderConfig, LowLatencyEncoder, ZeroCopyGpuBackend,
-    ZeroCopyPipeWireEncoder,
-};
+use sharedesk_codec::{EncoderConfig, LowLatencyEncoder};
+#[cfg(target_os = "linux")]
+use sharedesk_codec::{probe_zero_copy_gpu, ZeroCopyGpuBackend, ZeroCopyPipeWireEncoder};
 use sharedesk_input::create_default_injector;
 use sharedesk_proto::{
-    ClientToServer, DataChannelMessage, DisplayInfo, HostTelemetry, IceServerConfig,
+    ClientToServer, DataChannelMessage, DisplayInfo, HostTelemetry, IceServerConfig, InputEvent,
     StreamQuality, VideoCodec,
 };
 
 use crate::file_transfer::{handle_incoming_file_msg, send_file_over_dc, FileTransferState};
 use crate::signaling::SignalingHandle;
+
+/// Maps normalized pointer coordinates `[0.0, 1.0]` inside the currently viewed monitor
+/// onto the Host's full multi-monitor virtual desktop `[0.0, 1.0]`.
+#[derive(Debug, Clone)]
+struct PointerMapping {
+    virt_x: i32,
+    virt_y: i32,
+    virt_w: u32,
+    virt_h: u32,
+    active_x: i32,
+    active_y: i32,
+    active_w: u32,
+    active_h: u32,
+}
+
+impl Default for PointerMapping {
+    fn default() -> Self {
+        Self {
+            virt_x: 0,
+            virt_y: 0,
+            virt_w: 1920,
+            virt_h: 1080,
+            active_x: 0,
+            active_y: 0,
+            active_w: 1920,
+            active_h: 1080,
+        }
+    }
+}
+
+impl PointerMapping {
+    fn from_displays(
+        displays: &[DisplayInfo],
+        active_idx: usize,
+        os_virtual_bounds: Option<(i32, i32, u32, u32)>,
+    ) -> Self {
+        let Some(active) = displays.get(active_idx).or_else(|| displays.first()) else {
+            return Self::default();
+        };
+
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+            active.x,
+            active.y,
+            active.x + active.width as i32,
+            active.y + active.height as i32,
+        );
+
+        for d in displays {
+            min_x = min_x.min(d.x);
+            min_y = min_y.min(d.y);
+            max_x = max_x.max(d.x + d.width as i32);
+            max_y = max_y.max(d.y + d.height as i32);
+        }
+
+        if let Some((vx, vy, vw, vh)) = os_virtual_bounds {
+            min_x = min_x.min(vx);
+            min_y = min_y.min(vy);
+            max_x = max_x.max(vx + vw as i32);
+            max_y = max_y.max(vy + vh as i32);
+        }
+
+        Self {
+            virt_x: min_x,
+            virt_y: min_y,
+            virt_w: (max_x - min_x).max(1) as u32,
+            virt_h: (max_y - min_y).max(1) as u32,
+            active_x: active.x,
+            active_y: active.y,
+            active_w: active.width.max(1),
+            active_h: active.height.max(1),
+        }
+    }
+
+    fn map_event(&self, ev: &InputEvent) -> InputEvent {
+        match *ev {
+            InputEvent::MouseMoveAbs { x, y } => {
+                let px = self.active_x as f32 + x.clamp(0.0, 1.0) * self.active_w as f32;
+                let py = self.active_y as f32 + y.clamp(0.0, 1.0) * self.active_h as f32;
+                let vx = ((px - self.virt_x as f32) / self.virt_w as f32).clamp(0.0, 1.0);
+                let vy = ((py - self.virt_y as f32) / self.virt_h as f32).clamp(0.0, 1.0);
+                InputEvent::MouseMoveAbs { x: vx, y: vy }
+            }
+            ref other => other.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HostSessionConfig {
@@ -57,6 +142,8 @@ pub struct HostSession {
     pub file_state: Arc<Mutex<FileTransferState>>,
     stop_flag: Arc<AtomicBool>,
     keyframe_notify: Arc<Notify>,
+    remote_desc_set: Arc<AtomicBool>,
+    pending_ice: Arc<Mutex<Vec<RTCIceCandidateInit>>>,
 }
 
 impl HostSession {
@@ -88,7 +175,7 @@ impl HostSession {
 
         let pc = Arc::new(api.new_peer_connection(rtc_config).await?);
 
-        // Attach H.264 low-latency video track
+        // Attach H.264 low-latency video track (matches any H.264 profile-level-id negotiated with peer)
         let video_track = Arc::new(TrackLocalStaticSample::new(
             RTCRtpCodecCapability {
                 mime_type: MIME_TYPE_H264.to_owned(),
@@ -120,39 +207,55 @@ impl HostSession {
         };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let peer_connected = Arc::new(AtomicBool::new(false));
+        let keyframe_requested = Arc::new(AtomicBool::new(false));
         let keyframe_notify = Arc::new(Notify::new());
-        let screen_dims = Arc::new(Mutex::new((1280u32, 720u32)));
+        let pointer_map = Arc::new(Mutex::new(PointerMapping::default()));
         let desired_display = Arc::new(AtomicUsize::new(0));
         let display_changed = Arc::new(AtomicBool::new(false));
+        let peer_uses_json = Arc::new(AtomicBool::new(false));
 
         // 1. Control DataChannel (input + telemetry + clipboard + multi-monitor + RTT)
+        // Automatically supports both binary `bincode` (desktop) and JSON text (React Native / Web).
         let dc = pc.create_data_channel("sharedesk-control", None).await?;
         let dc_for_telemetry = Arc::clone(&dc);
 
         {
             let injector = Arc::new(Mutex::new(create_default_injector()));
-            let dims = Arc::clone(&screen_dims);
+            let pmap = Arc::clone(&pointer_map);
             let dc_reply = Arc::clone(&dc);
             let kf_notify = Arc::clone(&keyframe_notify);
+            let kf_flag = Arc::clone(&keyframe_requested);
             let desired_disp = Arc::clone(&desired_display);
             let disp_changed = Arc::clone(&display_changed);
+            let uses_json = Arc::clone(&peer_uses_json);
 
             dc.on_message(Box::new(move |msg: WebRtcDcMsg| {
                 let injector = Arc::clone(&injector);
-                let dims = Arc::clone(&dims);
+                let pmap = Arc::clone(&pmap);
                 let dc_reply = Arc::clone(&dc_reply);
                 let kf_notify = Arc::clone(&kf_notify);
+                let kf_flag = Arc::clone(&kf_flag);
                 let desired_disp = Arc::clone(&desired_disp);
                 let disp_changed = Arc::clone(&disp_changed);
+                let uses_json = Arc::clone(&uses_json);
                 Box::pin(async move {
-                    let Ok(decoded) = DataChannelMessage::from_bytes(&msg.data) else {
+                    let Ok((decoded, is_json)) =
+                        DataChannelMessage::from_wire(&msg.data, msg.is_string)
+                    else {
                         return;
                     };
+                    if is_json {
+                        uses_json.store(true, Ordering::Relaxed);
+                    }
                     match decoded {
                         DataChannelMessage::Input(ev) => {
-                            let (w, h) = *dims.lock().unwrap();
+                            let mapping = pmap.lock().unwrap().clone();
+                            let mapped = mapping.map_event(&ev);
                             if let Ok(mut inj) = injector.lock() {
-                                if let Err(err) = inj.inject(&ev, w, h) {
+                                if let Err(err) =
+                                    inj.inject(&mapped, mapping.virt_w, mapping.virt_h)
+                                {
                                     debug!("input inject error: {err}");
                                 }
                             }
@@ -165,11 +268,16 @@ impl HostSession {
                                 seq,
                                 client_time_us,
                             };
-                            if let Ok(bytes) = pong.to_bytes() {
+                            if is_json || uses_json.load(Ordering::Relaxed) {
+                                if let Ok(text) = pong.to_json_string() {
+                                    let _ = dc_reply.send_text(text).await;
+                                }
+                            } else if let Ok(bytes) = pong.to_bytes() {
                                 let _ = dc_reply.send(&Bytes::from(bytes)).await;
                             }
                         }
                         DataChannelMessage::RequestKeyframe => {
+                            kf_flag.store(true, Ordering::SeqCst);
                             kf_notify.notify_one();
                         }
                         DataChannelMessage::SelectDisplay(idx) => {
@@ -227,16 +335,19 @@ impl HostSession {
         // Monitor peer connection state
         {
             let stop = Arc::clone(&stop_flag);
+            let connected = Arc::clone(&peer_connected);
             let sid = cfg.session_id;
             pc.on_peer_connection_state_change(Box::new(move |state| {
                 let stop = Arc::clone(&stop);
+                let connected = Arc::clone(&connected);
                 Box::pin(async move {
                     info!(%sid, ?state, "host peer connection state changed");
+                    if state == RTCPeerConnectionState::Connected {
+                        connected.store(true, Ordering::SeqCst);
+                    }
                     if matches!(
                         state,
-                        RTCPeerConnectionState::Failed
-                            | RTCPeerConnectionState::Closed
-                            | RTCPeerConnectionState::Disconnected
+                        RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
                     ) {
                         stop.store(true, Ordering::SeqCst);
                     }
@@ -244,21 +355,24 @@ impl HostSession {
             }));
         }
 
-        // Create and send SDP Offer
+        // Create and send SDP Offer BEFORE triggering local ICE candidate gathering
         let offer = pc.create_offer(None).await?;
         let sdp = offer.sdp.clone();
-        pc.set_local_description(offer).await?;
         signaling.send(ClientToServer::SdpOffer {
             session_id: cfg.session_id,
             sdp,
         })?;
+        pc.set_local_description(offer).await?;
 
         // Spawn video capture/encode pipeline (Zero-Copy GPU on Wayland when available, else standard HW/SW)
         spawn_host_video_pipeline(
             cfg.clone(),
             video_track,
             dc_for_telemetry,
-            screen_dims,
+            peer_uses_json,
+            peer_connected,
+            keyframe_requested,
+            pointer_map,
             desired_display,
             display_changed,
             Arc::clone(&stop_flag),
@@ -276,6 +390,8 @@ impl HostSession {
             file_state,
             stop_flag,
             keyframe_notify,
+            remote_desc_set: Arc::new(AtomicBool::new(false)),
+            pending_ice: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -286,6 +402,14 @@ impl HostSession {
     pub async fn apply_answer(&self, sdp: String) -> Result<()> {
         let answer = RTCSessionDescription::answer(sdp)?;
         self.pc.set_remote_description(answer).await?;
+        self.remote_desc_set.store(true, Ordering::SeqCst);
+        let queued: Vec<RTCIceCandidateInit> = {
+            let mut q = self.pending_ice.lock().unwrap();
+            std::mem::take(&mut *q)
+        };
+        for cand in queued {
+            let _ = self.pc.add_ice_candidate(cand).await;
+        }
         Ok(())
     }
 
@@ -295,14 +419,17 @@ impl HostSession {
         sdp_mid: Option<String>,
         sdp_mline_index: Option<u16>,
     ) -> Result<()> {
-        self.pc
-            .add_ice_candidate(RTCIceCandidateInit {
-                candidate,
-                sdp_mid,
-                sdp_mline_index,
-                username_fragment: None,
-            })
-            .await?;
+        let init = RTCIceCandidateInit {
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+            username_fragment: None,
+        };
+        if !self.remote_desc_set.load(Ordering::SeqCst) {
+            self.pending_ice.lock().unwrap().push(init);
+            return Ok(());
+        }
+        self.pc.add_ice_candidate(init).await?;
         Ok(())
     }
 
@@ -313,8 +440,20 @@ impl HostSession {
     }
 }
 
-fn send_dc_msg(rt: &tokio::runtime::Handle, dc: &Arc<RTCDataChannel>, msg: DataChannelMessage) {
-    if let Ok(bytes) = msg.to_bytes() {
+fn send_dc_msg(
+    rt: &tokio::runtime::Handle,
+    dc: &Arc<RTCDataChannel>,
+    peer_uses_json: &Arc<AtomicBool>,
+    msg: DataChannelMessage,
+) {
+    if peer_uses_json.load(Ordering::Relaxed) {
+        if let Ok(text) = msg.to_json_string() {
+            let dc_c = Arc::clone(dc);
+            rt.spawn(async move {
+                let _ = dc_c.send_text(text).await;
+            });
+        }
+    } else if let Ok(bytes) = msg.to_bytes() {
         let dc_c = Arc::clone(dc);
         rt.spawn(async move {
             let _ = dc_c.send(&Bytes::from(bytes)).await;
@@ -327,7 +466,10 @@ fn spawn_host_video_pipeline(
     cfg: HostSessionConfig,
     video_track: Arc<TrackLocalStaticSample>,
     dc: Arc<RTCDataChannel>,
-    screen_dims: Arc<Mutex<(u32, u32)>>,
+    peer_uses_json: Arc<AtomicBool>,
+    peer_connected: Arc<AtomicBool>,
+    keyframe_requested: Arc<AtomicBool>,
+    pointer_map: Arc<Mutex<PointerMapping>>,
     desired_display: Arc<AtomicUsize>,
     display_changed: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
@@ -335,6 +477,21 @@ fn spawn_host_video_pipeline(
     let rt_handle = tokio::runtime::Handle::current();
 
     std::thread::spawn(move || {
+        // Wait until WebRTC ICE/DTLS is Connected so the very first IDR keyframe (SPS+PPS)
+        // is delivered to the viewer instead of being dropped during handshake.
+        let wait_start = Instant::now();
+        while !stop_flag.load(Ordering::SeqCst)
+            && !peer_connected.load(Ordering::SeqCst)
+            && wait_start.elapsed() < Duration::from_secs(12)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if stop_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        // Clear any early keyframe flag because we are about to start with a fresh IDR.
+        keyframe_requested.store(false, Ordering::SeqCst);
+
         // Fast path on Linux Wayland: direct PipeWire -> GPU VA-API / NVENC Zero-Copy H.264!
         #[cfg(target_os = "linux")]
         if !cfg.force_synthetic_capture
@@ -347,7 +504,9 @@ fn spawn_host_video_pipeline(
                 &cfg,
                 &video_track,
                 &dc,
-                &screen_dims,
+                &peer_uses_json,
+                &keyframe_requested,
+                &pointer_map,
                 &desired_display,
                 &display_changed,
                 &stop_flag,
@@ -364,7 +523,9 @@ fn spawn_host_video_pipeline(
             &cfg,
             &video_track,
             &dc,
-            &screen_dims,
+            &peer_uses_json,
+            &keyframe_requested,
+            &pointer_map,
             &desired_display,
             &display_changed,
             &stop_flag,
@@ -379,25 +540,34 @@ fn run_wayland_zero_copy_pipeline(
     cfg: &HostSessionConfig,
     video_track: &Arc<TrackLocalStaticSample>,
     dc: &Arc<RTCDataChannel>,
-    screen_dims: &Arc<Mutex<(u32, u32)>>,
+    peer_uses_json: &Arc<AtomicBool>,
+    keyframe_requested: &Arc<AtomicBool>,
+    pointer_map: &Arc<Mutex<PointerMapping>>,
     desired_display: &Arc<AtomicUsize>,
     display_changed: &Arc<AtomicBool>,
     stop_flag: &Arc<AtomicBool>,
 ) -> Result<()> {
-    use sharedesk_capture::wayland_portal::WaylandPortalSession;
+    use sharedesk_capture::wayland_portal::{
+        query_linux_virtual_desktop_bounds, WaylandPortalSession,
+    };
 
     let portal = WaylandPortalSession::open(cfg.quality.max_width, cfg.quality.max_height)
         .map_err(|e| anyhow::anyhow!(e))?;
     let displays: Vec<DisplayInfo> = portal.streams.iter().map(|s| s.display.clone()).collect();
-    let mut active_idx = 0usize;
+    let os_bounds = query_linux_virtual_desktop_bounds();
+    let mut active_idx = displays
+        .iter()
+        .position(|d| d.is_primary)
+        .unwrap_or(0);
 
     while !stop_flag.load(Ordering::SeqCst) {
         let stream = &portal.streams[active_idx.min(portal.streams.len() - 1)];
-        let width = stream.display.width;
-        let height = stream.display.height;
-        *screen_dims.lock().unwrap() = (width, height);
+        let width = stream.capture_width;
+        let height = stream.capture_height;
+        *pointer_map.lock().unwrap() =
+            PointerMapping::from_displays(&displays, active_idx, os_bounds);
 
-        let zc_enc = ZeroCopyPipeWireEncoder::start(
+        let mut zc_enc = ZeroCopyPipeWireEncoder::start(
             stream.node_id,
             width,
             height,
@@ -405,9 +575,21 @@ fn run_wayland_zero_copy_pipeline(
             cfg.quality.bitrate_kbps,
         )?;
         let enc_name = zc_enc.backend_name().to_string();
-        send_dc_msg(rt_handle, dc, DataChannelMessage::DisplayList(displays.clone()));
-        send_dc_msg(rt_handle, dc, DataChannelMessage::ActiveDisplay(active_idx));
+        send_dc_msg(
+            rt_handle,
+            dc,
+            peer_uses_json,
+            DataChannelMessage::DisplayList(displays.clone()),
+        );
+        send_dc_msg(
+            rt_handle,
+            dc,
+            peer_uses_json,
+            DataChannelMessage::ActiveDisplay(active_idx),
+        );
 
+        let started_at = Instant::now();
+        let mut got_first_pkt = false;
         let mut last_telemetry = Instant::now();
         let mut frames_in_window = 0u32;
 
@@ -421,17 +603,28 @@ fn run_wayland_zero_copy_pipeline(
                 }
             }
 
+            if keyframe_requested.swap(false, Ordering::SeqCst)
+                && started_at.elapsed() >= Duration::from_millis(800)
+            {
+                info!("restarting Zero-Copy encoder to emit immediate IDR keyframe");
+                break;
+            }
+
             if let Some(pkt) = zc_enc.recv_packet_timeout(Duration::from_millis(50)) {
+                got_first_pkt = true;
                 frames_in_window += 1;
-                let track = Arc::clone(video_track);
                 let sample = Sample {
                     data: Bytes::from(pkt.data),
                     duration: pkt.duration,
                     ..Default::default()
                 };
-                rt_handle.spawn(async move {
-                    let _ = track.write_sample(&sample).await;
-                });
+                let _ = rt_handle.block_on(video_track.write_sample(&sample));
+            } else if zc_enc.has_exited()
+                || (!got_first_pkt && started_at.elapsed() >= Duration::from_secs(4))
+            {
+                anyhow::bail!(
+                    "zero-copy pipeline produced no frames or exited prematurely; falling back"
+                );
             }
 
             if last_telemetry.elapsed() >= Duration::from_millis(500) {
@@ -439,11 +632,13 @@ fn run_wayland_zero_copy_pipeline(
                 send_dc_msg(
                     rt_handle,
                     dc,
+                    peer_uses_json,
                     DataChannelMessage::DisplayList(displays.clone()),
                 );
                 send_dc_msg(
                     rt_handle,
                     dc,
+                    peer_uses_json,
                     DataChannelMessage::Telemetry(HostTelemetry {
                         width,
                         height,
@@ -463,13 +658,26 @@ fn run_wayland_zero_copy_pipeline(
     Ok(())
 }
 
+fn fit_output_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let mw = max_w.max(64);
+    let mh = max_h.max(64);
+    let scale = (mw as f64 / src_w.max(1) as f64)
+        .min(mh as f64 / src_h.max(1) as f64)
+        .min(1.0);
+    let w = (((src_w as f64 * scale).round() as u32).max(64)) & !1;
+    let h = (((src_h as f64 * scale).round() as u32).max(64)) & !1;
+    (w, h)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_standard_capture_pipeline(
     rt_handle: &tokio::runtime::Handle,
     cfg: &HostSessionConfig,
     video_track: &Arc<TrackLocalStaticSample>,
     dc: &Arc<RTCDataChannel>,
-    screen_dims: &Arc<Mutex<(u32, u32)>>,
+    peer_uses_json: &Arc<AtomicBool>,
+    keyframe_requested: &Arc<AtomicBool>,
+    pointer_map: &Arc<Mutex<PointerMapping>>,
     desired_display: &Arc<AtomicUsize>,
     display_changed: &Arc<AtomicBool>,
     stop_flag: &Arc<AtomicBool>,
@@ -487,31 +695,46 @@ fn run_standard_capture_pipeline(
     };
 
     let (mut width, mut height) = capturer.dimensions();
-    *screen_dims.lock().unwrap() = (width, height);
     let mut displays = capturer.displays();
     let mut active_idx = capturer.active_display();
+    #[cfg(target_os = "linux")]
+    let os_bounds = sharedesk_capture::wayland_portal::query_linux_virtual_desktop_bounds();
+    #[cfg(not(target_os = "linux"))]
+    let os_bounds: Option<(i32, i32, u32, u32)> = None;
+    *pointer_map.lock().unwrap() = PointerMapping::from_displays(&displays, active_idx, os_bounds);
+    let mut prefer_hw = cfg.quality.prefer_hardware;
+
+    let make_enc_cfg = |w: u32, h: u32, use_hw: bool| {
+        let (out_w, out_h) = fit_output_dimensions(w, h, cfg.quality.max_width, cfg.quality.max_height);
+        EncoderConfig {
+            width: w,
+            height: h,
+            out_width: Some(out_w),
+            out_height: Some(out_h),
+            fps: cfg.quality.target_fps.clamp(10, 120),
+            bitrate_kbps: cfg.quality.bitrate_kbps.clamp(500, 50_000),
+            codec: VideoCodec::H264,
+            prefer_hardware: use_hw,
+            keyint_frames: cfg.quality.target_fps.clamp(15, 60),
+        }
+    };
+
+    let mut enc_cfg = make_enc_cfg(width, height, prefer_hw);
+    let mut out_width = enc_cfg.out_width.unwrap_or(width);
+    let mut out_height = enc_cfg.out_height.unwrap_or(height);
 
     info!(
         backend = capturer.backend_name(),
-        width,
-        height,
+        capture_width = width,
+        capture_height = height,
+        out_width,
+        out_height,
         displays = displays.len(),
         fps = cfg.quality.target_fps,
         bitrate_kbps = cfg.quality.bitrate_kbps,
         "host capture pipeline started"
     );
 
-    let make_enc_cfg = |w: u32, h: u32| EncoderConfig {
-        width: w,
-        height: h,
-        fps: cfg.quality.target_fps.clamp(10, 120),
-        bitrate_kbps: cfg.quality.bitrate_kbps.clamp(500, 50_000),
-        codec: VideoCodec::H264,
-        prefer_hardware: cfg.quality.prefer_hardware,
-        keyint_frames: cfg.quality.target_fps.clamp(15, 120),
-    };
-
-    let mut enc_cfg = make_enc_cfg(width, height);
     let mut encoder = match LowLatencyEncoder::start(enc_cfg.clone()) {
         Ok(e) => e,
         Err(err) => {
@@ -526,6 +749,9 @@ fn run_standard_capture_pipeline(
     let mut frames_in_window = 0u32;
     let mut encode_ms_acc = 0.0f32;
     let mut sent_display_list = false;
+    let mut pushed_since_start = 0u32;
+    let mut packets_since_start = 0u64;
+    let mut encoder_started_at = Instant::now();
 
     while !stop_flag.load(Ordering::SeqCst) {
         let loop_start = Instant::now();
@@ -537,22 +763,32 @@ fn run_standard_capture_pipeline(
                 Ok(disp) => {
                     active_idx = disp.index;
                     displays = capturer.displays();
-                    send_dc_msg(rt_handle, dc, DataChannelMessage::ActiveDisplay(active_idx));
-                    if disp.width != width || disp.height != height {
-                        width = disp.width;
-                        height = disp.height;
-                        *screen_dims.lock().unwrap() = (width, height);
-                        enc_cfg = make_enc_cfg(width, height);
-                        encoder.finish();
-                        match LowLatencyEncoder::start(enc_cfg.clone()) {
-                            Ok(new_enc) => {
-                                encoder_name = new_enc.encoder_name().to_string();
-                                encoder = new_enc;
-                            }
-                            Err(err) => {
-                                warn!("failed to restart encoder on display switch: {err}");
-                                break;
-                            }
+                    let (new_w, new_h) = capturer.dimensions();
+                    width = new_w;
+                    height = new_h;
+                    *pointer_map.lock().unwrap() =
+                        PointerMapping::from_displays(&displays, active_idx, os_bounds);
+                    send_dc_msg(
+                        rt_handle,
+                        dc,
+                        peer_uses_json,
+                        DataChannelMessage::ActiveDisplay(active_idx),
+                    );
+                    enc_cfg = make_enc_cfg(width, height, prefer_hw);
+                    out_width = enc_cfg.out_width.unwrap_or(width);
+                    out_height = enc_cfg.out_height.unwrap_or(height);
+                    encoder.finish();
+                    match LowLatencyEncoder::start(enc_cfg.clone()) {
+                        Ok(new_enc) => {
+                            encoder_name = new_enc.encoder_name().to_string();
+                            encoder = new_enc;
+                            pushed_since_start = 0;
+                            packets_since_start = 0;
+                            encoder_started_at = Instant::now();
+                        }
+                        Err(err) => {
+                            warn!("failed to restart encoder on display switch: {err}");
+                            break;
                         }
                     }
                     info!(display = %disp.name, width, height, "switched active monitor");
@@ -563,10 +799,26 @@ fn run_standard_capture_pipeline(
             }
         }
 
+        // Honor RequestKeyframe from Viewer (e.g. mobile join or manual refresh)
+        if keyframe_requested.swap(false, Ordering::SeqCst)
+            && encoder_started_at.elapsed() >= Duration::from_millis(800)
+        {
+            info!("restarting encoder to emit immediate IDR keyframe");
+            encoder.finish();
+            if let Ok(new_enc) = LowLatencyEncoder::start(enc_cfg.clone()) {
+                encoder_name = new_enc.encoder_name().to_string();
+                encoder = new_enc;
+                pushed_since_start = 0;
+                packets_since_start = 0;
+                encoder_started_at = Instant::now();
+            }
+        }
+
         match capturer.next_frame() {
             Ok(frame) => {
                 if frame.width == width && frame.height == height {
                     if let Ok(enc_dur) = encoder.push_rgba_frame(&frame.rgba) {
+                        pushed_since_start = pushed_since_start.saturating_add(1);
                         frames_in_window += 1;
                         encode_ms_acc += enc_dur.as_secs_f32() * 1000.0;
                     }
@@ -578,15 +830,39 @@ fn run_standard_capture_pipeline(
         }
 
         for pkt in encoder.drain_packets() {
-            let track = Arc::clone(video_track);
+            packets_since_start += 1;
             let sample = Sample {
                 data: Bytes::from(pkt.data),
                 duration: pkt.duration,
                 ..Default::default()
             };
-            rt_handle.spawn(async move {
-                let _ = track.write_sample(&sample).await;
-            });
+            let _ = rt_handle.block_on(video_track.write_sample(&sample));
+        }
+
+        // If a hardware encoder exited or produced zero packets after 45 frames, fall back to libx264!
+        if prefer_hw
+            && (encoder.has_exited() || (pushed_since_start >= 45 && packets_since_start == 0))
+        {
+            warn!(
+                encoder = %encoder_name,
+                "hardware encoder failed to produce H.264 packets; falling back to libx264"
+            );
+            prefer_hw = false;
+            enc_cfg = make_enc_cfg(width, height, false);
+            encoder.finish();
+            match LowLatencyEncoder::start(enc_cfg.clone()) {
+                Ok(sw_enc) => {
+                    encoder_name = sw_enc.encoder_name().to_string();
+                    encoder = sw_enc;
+                    pushed_since_start = 0;
+                    packets_since_start = 0;
+                    encoder_started_at = Instant::now();
+                }
+                Err(err) => {
+                    warn!("software fallback encoder failed: {err}");
+                    break;
+                }
+            }
         }
 
         if !sent_display_list || last_telemetry.elapsed() >= Duration::from_millis(500) {
@@ -594,15 +870,22 @@ fn run_standard_capture_pipeline(
             send_dc_msg(
                 rt_handle,
                 dc,
+                peer_uses_json,
                 DataChannelMessage::DisplayList(displays.clone()),
             );
-            send_dc_msg(rt_handle, dc, DataChannelMessage::ActiveDisplay(active_idx));
             send_dc_msg(
                 rt_handle,
                 dc,
+                peer_uses_json,
+                DataChannelMessage::ActiveDisplay(active_idx),
+            );
+            send_dc_msg(
+                rt_handle,
+                dc,
+                peer_uses_json,
                 DataChannelMessage::Telemetry(HostTelemetry {
-                    width,
-                    height,
+                    width: out_width,
+                    height: out_height,
                     encoder_name: encoder_name.clone(),
                     capture_fps: frames_in_window as f32 / secs,
                     encode_ms: if frames_in_window > 0 {
@@ -683,15 +966,12 @@ fn spawn_host_audio_pipeline(
             }
 
             for pkt in encoder.drain_packets() {
-                let track = Arc::clone(&audio_track);
                 let sample = Sample {
                     data: Bytes::from(pkt.data),
                     duration: pkt.duration,
                     ..Default::default()
                 };
-                rt_handle.spawn(async move {
-                    let _ = track.write_sample(&sample).await;
-                });
+                let _ = rt_handle.block_on(audio_track.write_sample(&sample));
             }
 
             if force_synthetic {
@@ -705,4 +985,63 @@ fn spawn_host_audio_pipeline(
         encoder.finish();
         info!("host Opus audio pipeline stopped");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_mapping_maps_active_monitor_within_dual_monitor_virtual_desktop() {
+        let displays = vec![
+            DisplayInfo {
+                index: 0,
+                name: "Monitor 1".into(),
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                is_primary: true,
+            },
+            DisplayInfo {
+                index: 1,
+                name: "Monitor 2".into(),
+                width: 1920,
+                height: 1080,
+                x: 1920,
+                y: 0,
+                is_primary: false,
+            },
+        ];
+
+        // Viewing Monitor 1: center (0.5, 0.5) must land at x = 0.25 of 3840px desktop
+        let m0 = PointerMapping::from_displays(&displays, 0, None);
+        match m0.map_event(&InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 }) {
+            InputEvent::MouseMoveAbs { x, y } => {
+                assert!((x - 0.25).abs() < 1e-5);
+                assert!((y - 0.5).abs() < 1e-5);
+            }
+            _ => panic!("expected MouseMoveAbs"),
+        }
+
+        // Viewing Monitor 2: center (0.5, 0.5) must land at x = 0.75 of 3840px desktop
+        let m1 = PointerMapping::from_displays(&displays, 1, None);
+        match m1.map_event(&InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 }) {
+            InputEvent::MouseMoveAbs { x, y } => {
+                assert!((x - 0.75).abs() < 1e-5);
+                assert!((y - 0.5).abs() < 1e-5);
+            }
+            _ => panic!("expected MouseMoveAbs"),
+        }
+
+        // Single shared monitor on Wayland when OS reports 3840x1080 virtual bounds
+        let m_single = PointerMapping::from_displays(&displays[..1], 0, Some((0, 0, 3840, 1080)));
+        match m_single.map_event(&InputEvent::MouseMoveAbs { x: 1.0, y: 0.5 }) {
+            InputEvent::MouseMoveAbs { x, y } => {
+                assert!((x - 0.5).abs() < 1e-5);
+                assert!((y - 0.5).abs() < 1e-5);
+            }
+            _ => panic!("expected MouseMoveAbs"),
+        }
+    }
 }

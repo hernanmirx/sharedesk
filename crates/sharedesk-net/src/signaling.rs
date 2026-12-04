@@ -173,3 +173,24 @@ pub fn http_to_ws_url(server_http_url: &str) -> String {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_https_domain_to_wss() {
+        assert_eq!(
+            http_to_ws_url("https://sharedesk.mirx.com.ar"),
+            "wss://sharedesk.mirx.com.ar/ws"
+        );
+        assert_eq!(
+            http_to_ws_url("https://sharedesk.mirx.com.ar/"),
+            "wss://sharedesk.mirx.com.ar/ws"
+        );
+        assert_eq!(
+            http_to_ws_url("http://192.168.1.59:8443"),
+            "ws://192.168.1.59:8443/ws"
+        );
+    }
+}
+

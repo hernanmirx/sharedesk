@@ -1,20 +1,22 @@
 use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use sharedesk_proto::VideoCodec;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::nal::AnnexBAccessUnitAssembler;
 use crate::probe::{select_best_encoder, EncoderCandidate};
-use crate::CodecError;
+use crate::{ffmpeg_command, CodecError};
 
 #[derive(Debug, Clone)]
 pub struct EncoderConfig {
     pub width: u32,
     pub height: u32,
+    pub out_width: Option<u32>,
+    pub out_height: Option<u32>,
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub codec: VideoCodec,
@@ -27,6 +29,8 @@ impl Default for EncoderConfig {
         Self {
             width: 1280,
             height: 720,
+            out_width: None,
+            out_height: None,
             fps: 60,
             bitrate_kbps: 8_000,
             codec: VideoCodec::H264,
@@ -65,7 +69,7 @@ impl LowLatencyEncoder {
         config: EncoderConfig,
         candidate: EncoderCandidate,
     ) -> Result<Self, CodecError> {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = ffmpeg_command();
         cmd.args(["-hide_banner", "-loglevel", "error"]);
 
         if candidate.ffmpeg_name.ends_with("_vaapi") {
@@ -75,10 +79,10 @@ impl LowLatencyEncoder {
         let size_arg = format!("{}x{}", config.width, config.height);
         let fps_arg = config.fps.max(1).to_string();
         let bitrate_arg = format!("{}k", config.bitrate_kbps.max(500));
-        // Tight VBV buffer (~2 frames) keeps latency minimal like Parsec/Sunshine.
-        let bufsize_kbps = ((config.bitrate_kbps * 2) / config.fps.max(1)).max(500);
+        // Keep VBV tight for low latency while leaving room for 1080p IDR keyframes.
+        let bufsize_kbps = (config.bitrate_kbps / 2).max(1000);
         let bufsize_arg = format!("{bufsize_kbps}k");
-        let keyint_arg = config.keyint_frames.max(15).to_string();
+        let keyint_arg = config.keyint_frames.clamp(15, 60).to_string();
 
         cmd.args([
             "-fflags",
@@ -97,9 +101,24 @@ impl LowLatencyEncoder {
             "pipe:0",
         ]);
 
+        let target_w = config.out_width.unwrap_or(config.width) & !1;
+        let target_h = config.out_height.unwrap_or(config.height) & !1;
+        let needs_scale = target_w >= 64
+            && target_h >= 64
+            && (target_w != config.width || target_h != config.height);
+
         if candidate.ffmpeg_name.ends_with("_vaapi") {
-            cmd.args(["-vf", "format=nv12,hwupload"]);
+            let vf = if needs_scale {
+                format!("scale={target_w}:{target_h}:flags=fast_bilinear,format=nv12,hwupload")
+            } else {
+                "format=nv12,hwupload".to_string()
+            };
+            cmd.args(["-vf", &vf]);
         } else {
+            if needs_scale {
+                let vf = format!("scale={target_w}:{target_h}:flags=fast_bilinear");
+                cmd.args(["-vf", &vf]);
+            }
             cmd.args(["-pix_fmt", "yuv420p"]);
         }
 
@@ -131,7 +150,23 @@ impl LowLatencyEncoder {
                     "repeat-headers=1:aud=1:sliced-threads=1",
                 ]);
             }
-            "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" => {
+            "h264_nvenc" => {
+                cmd.args([
+                    "-preset",
+                    "p1",
+                    "-tune",
+                    "ull",
+                    "-profile:v",
+                    "baseline",
+                    "-zerolatency",
+                    "1",
+                    "-rc",
+                    "cbr",
+                    "-delay",
+                    "0",
+                ]);
+            }
+            "hevc_nvenc" | "av1_nvenc" => {
                 cmd.args([
                     "-preset",
                     "p1",
@@ -145,13 +180,36 @@ impl LowLatencyEncoder {
                     "0",
                 ]);
             }
-            "h264_vaapi" | "hevc_vaapi" => {
+            "h264_vaapi" => {
+                cmd.args([
+                    "-profile:v",
+                    "constrained_baseline",
+                    "-rc_mode",
+                    "CBR",
+                    "-aud",
+                    "1",
+                ]);
+            }
+            "hevc_vaapi" => {
                 cmd.args(["-rc_mode", "CBR", "-aud", "1"]);
             }
-            "h264_qsv" | "hevc_qsv" => {
+            "h264_qsv" => {
+                cmd.args(["-profile:v", "baseline", "-preset", "veryfast", "-look_ahead", "0"]);
+            }
+            "hevc_qsv" => {
                 cmd.args(["-preset", "veryfast", "-look_ahead", "0"]);
             }
-            "h264_amf" | "hevc_amf" => {
+            "h264_amf" => {
+                cmd.args([
+                    "-profile:v",
+                    "constrained_baseline",
+                    "-usage",
+                    "ultralowlatency",
+                    "-rc",
+                    "cbr",
+                ]);
+            }
+            "hevc_amf" => {
                 cmd.args(["-usage", "ultralowlatency", "-rc", "cbr"]);
             }
             "h264_mf" | "hevc_mf" => {
@@ -198,7 +256,7 @@ impl LowLatencyEncoder {
                 let mut err_buf = String::new();
                 let _ = stderr.read_to_string(&mut err_buf);
                 if !err_buf.trim().is_empty() {
-                    debug!("ffmpeg encoder stderr: {}", err_buf.trim());
+                    warn!("ffmpeg encoder stderr: {}", err_buf.trim());
                 }
             });
         }
@@ -260,6 +318,10 @@ impl LowLatencyEncoder {
 
     pub fn config(&self) -> &EncoderConfig {
         &self.config
+    }
+
+    pub fn has_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
     /// Push one raw RGBA8 frame (`width * height * 4` bytes) into the encoder pipe.

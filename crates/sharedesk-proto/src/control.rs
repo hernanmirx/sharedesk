@@ -157,6 +157,24 @@ impl DataChannelMessage {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, bincode::Error> {
         bincode::deserialize(bytes)
     }
+
+    pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Decode either a JSON text frame (used by React Native / Web clients)
+    /// or a compact `bincode` binary frame (used by Rust desktop clients).
+    /// Returns `(message, is_json)`.
+    pub fn from_wire(bytes: &[u8], is_string: bool) -> Result<(Self, bool), String> {
+        if is_string || bytes.first().copied() == Some(b'{') {
+            if let Ok(msg) = serde_json::from_slice::<Self>(bytes) {
+                return Ok((msg, true));
+            }
+        }
+        Self::from_bytes(bytes)
+            .map(|m| (m, false))
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Dedicated binary protocol over the separate `sharedesk-files` WebRTC DataChannel
@@ -208,11 +226,30 @@ mod tests {
     fn data_channel_bincode_roundtrip() {
         let msg = DataChannelMessage::Input(InputEvent::MouseMoveAbs { x: 0.42, y: 0.77 });
         let bytes = msg.to_bytes().unwrap();
-        let decoded = DataChannelMessage::from_bytes(&bytes).unwrap();
+        let (decoded, is_json) = DataChannelMessage::from_wire(&bytes, false).unwrap();
+        assert!(!is_json);
         match decoded {
             DataChannelMessage::Input(InputEvent::MouseMoveAbs { x, y }) => {
                 assert!((x - 0.42).abs() < 1e-6);
                 assert!((y - 0.77).abs() < 1e-6);
+            }
+            _ => panic!("unexpected variant"),
+        }
+    }
+
+    #[test]
+    fn data_channel_json_roundtrip_for_mobile() {
+        let msg = DataChannelMessage::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        let json = msg.to_json_string().unwrap();
+        let (decoded, is_json) = DataChannelMessage::from_wire(json.as_bytes(), true).unwrap();
+        assert!(is_json);
+        match decoded {
+            DataChannelMessage::Input(InputEvent::MouseButton { button, pressed }) => {
+                assert_eq!(button, MouseButton::Left);
+                assert!(pressed);
             }
             _ => panic!("unexpected variant"),
         }

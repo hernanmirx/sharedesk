@@ -1,9 +1,9 @@
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use sharedesk_proto::VideoCodec;
 use tracing::{debug, info};
 
-use crate::CodecError;
+use crate::{ffmpeg_command, CodecError};
 
 #[derive(Debug, Clone)]
 pub struct EncoderCandidate {
@@ -72,7 +72,7 @@ pub fn select_best_encoder(
     codec: VideoCodec,
     prefer_hardware: bool,
 ) -> Result<EncoderCandidate, CodecError> {
-    let available = Command::new("ffmpeg")
+    let available = ffmpeg_command()
         .args(["-hide_banner", "-encoders"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -107,7 +107,7 @@ pub fn select_best_encoder(
 }
 
 fn probe_encoder_works(encoder_name: &str) -> bool {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = ffmpeg_command();
     cmd.args(["-hide_banner", "-loglevel", "error"]);
 
     if encoder_name.ends_with("_vaapi") {
