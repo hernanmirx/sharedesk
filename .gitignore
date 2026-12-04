@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.db
+*.db-shm
+*.db-wal
+.env
+.sharedesk/
+
+dist/
+*.apk
+*.aab
+*.ipa
