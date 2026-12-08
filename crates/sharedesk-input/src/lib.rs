@@ -18,6 +18,11 @@ pub enum InputError {
 pub trait InputInjector: Send {
     fn backend_name(&self) -> &'static str;
     fn inject(&mut self, event: &InputEvent, screen_w: u32, screen_h: u32) -> Result<(), InputError>;
+    /// Whether this input backend has kernel/desktop permission to send keystrokes
+    /// into the OS lock screen (`/dev/uinput` on Linux, or `LocalSystem` on Windows `Winlogon`).
+    fn can_unlock_lock_screen(&self) -> bool {
+        false
+    }
 }
 
 /// Safe no-op injector used when host lacks input permissions or during headless tests.

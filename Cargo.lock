@@ -4176,7 +4176,7 @@ dependencies = [
 
 [[package]]
 name = "sharedesk-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4187,6 +4187,7 @@ dependencies = [
  "hostname",
  "serde",
  "serde_json",
+ "sharedesk-capture",
  "sharedesk-codec",
  "sharedesk-net",
  "sharedesk-proto",
@@ -4198,7 +4199,7 @@ dependencies = [
 
 [[package]]
 name = "sharedesk-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "thiserror 2.0.21",
@@ -4207,10 +4208,11 @@ dependencies = [
 
 [[package]]
 name = "sharedesk-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ashpd",
  "directories",
+ "libc",
  "sharedesk-proto",
  "thiserror 2.0.21",
  "tokio",
@@ -4221,7 +4223,7 @@ dependencies = [
 
 [[package]]
 name = "sharedesk-codec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sharedesk-proto",
  "thiserror 2.0.21",
@@ -4230,7 +4232,7 @@ dependencies = [
 
 [[package]]
 name = "sharedesk-input"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "sharedesk-proto",
@@ -4242,7 +4244,7 @@ dependencies = [
 
 [[package]]
 name = "sharedesk-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4271,7 +4273,7 @@ dependencies = [
 
 [[package]]
 name = "sharedesk-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4289,7 +4291,7 @@ dependencies = [
 
 [[package]]
 name = "sharedesk-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",

@@ -1,5 +1,8 @@
+use std::time::{Duration, Instant};
+
 use sharedesk_proto::DisplayInfo;
 use windows::core::Interface;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -9,6 +12,11 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
     IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
+    SRCCOPY,
 };
 
 use crate::{CaptureError, CapturedFrame, ScreenCapturer};
@@ -20,12 +28,13 @@ struct DxgiOutputEntry {
 }
 
 /// Hardware GPU screen capturer using Windows DXGI Desktop Duplication API
-/// with full multi-adapter / multi-monitor enumeration and live monitor switching.
+/// with multi-monitor enumeration, live monitor switching, GDI static/Winlogon fallback,
+/// and automatic `IDXGIOutputDuplication` self-healing across Windows screen lock/unlock transitions.
 pub struct DxgiCapturer {
     factory: IDXGIFactory1,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    duplication: IDXGIOutputDuplication,
+    device: Option<ID3D11Device>,
+    context: Option<ID3D11DeviceContext>,
+    duplication: Option<IDXGIOutputDuplication>,
     staging: Option<ID3D11Texture2D>,
     entries: Vec<DxgiOutputEntry>,
     active_display: usize,
@@ -33,6 +42,8 @@ pub struct DxgiCapturer {
     height: u32,
     last_frame: Vec<u8>,
     has_real_frame: bool,
+    was_locked: bool,
+    last_reopen_attempt: Option<Instant>,
 }
 
 // SAFETY: DxgiCapturer is owned exclusively by a single capture thread.
@@ -41,6 +52,9 @@ unsafe impl Send for DxgiCapturer {}
 impl DxgiCapturer {
     pub fn new() -> Result<Self, CaptureError> {
         unsafe {
+            let _ = crate::lock_screen::sync_windows_thread_desktop();
+            let was_locked = crate::lock_screen::is_host_session_locked();
+
             let factory: IDXGIFactory1 = CreateDXGIFactory1()
                 .map_err(|e| CaptureError::NoDisplay(format!("CreateDXGIFactory1 failed: {e}")))?;
 
@@ -110,17 +124,35 @@ impl DxgiCapturer {
                     if i == active_idx {
                         continue;
                     }
-                    if let Ok(res) = open_duplication(&factory, entry.adapter_idx, entry.output_idx) {
+                    if let Ok(res) = open_duplication(&factory, entry.adapter_idx, entry.output_idx)
+                    {
                         active_idx = i;
                         opened = Ok(res);
                         break;
                     }
                 }
             }
-            let (device, context, duplication) = opened?;
 
             let width = entries[active_idx].info.width;
             let height = entries[active_idx].info.height;
+            let mut last_frame = vec![0u8; (width * height * 4) as usize];
+            let mut has_real_frame = false;
+
+            let (device, context, duplication) = match opened {
+                Ok((d, c, dup)) => (Some(d), Some(c), Some(dup)),
+                Err(err) => {
+                    // When Windows is locked on Winlogon (or running under RDP/GDI), allow
+                    // DxgiCapturer to stay alive and self-heal automatically as soon as unlocked!
+                    tracing::info!(
+                        "DXGI DuplicateOutput currently unavailable ({err}); standing by for GDI/unlock recovery"
+                    );
+                    if let Some(gdi_rgba) = try_capture_gdi(&entries[active_idx].info) {
+                        last_frame = gdi_rgba;
+                        has_real_frame = true;
+                    }
+                    (None, None, None)
+                }
+            };
 
             Ok(Self {
                 factory,
@@ -132,9 +164,55 @@ impl DxgiCapturer {
                 active_display: active_idx,
                 width,
                 height,
-                last_frame: vec![0u8; (width * height * 4) as usize],
-                has_real_frame: false,
+                last_frame,
+                has_real_frame,
+                was_locked,
+                last_reopen_attempt: Some(Instant::now()),
             })
+        }
+    }
+
+    fn invalidate_duplication(&mut self) {
+        self.staging = None;
+        self.duplication = None;
+        self.context = None;
+        self.device = None;
+        self.has_real_frame = false;
+    }
+
+    fn try_reopen_duplication(&mut self) {
+        let can_try = self
+            .last_reopen_attempt
+            .map(|t| t.elapsed() >= Duration::from_millis(450))
+            .unwrap_or(true);
+        if !can_try {
+            return;
+        }
+        self.last_reopen_attempt = Some(Instant::now());
+        let _ = crate::lock_screen::sync_windows_thread_desktop();
+
+        let Some(entry) = self.entries.get(self.active_display) else {
+            return;
+        };
+        unsafe {
+            // Recreate IDXGIFactory1 AFTER SetThreadDesktop so WDDM drivers bind to the
+            // active desktop security context (e.g. switching between Default and Winlogon).
+            if let Ok(fresh_factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                self.factory = fresh_factory;
+            }
+            if let Ok((dev, ctx, dup)) =
+                open_duplication(&self.factory, entry.adapter_idx, entry.output_idx)
+            {
+                tracing::info!(
+                    display = %entry.info.name,
+                    "re-acquired Windows DXGI Desktop Duplication on active desktop"
+                );
+                self.device = Some(dev);
+                self.context = Some(ctx);
+                self.duplication = Some(dup);
+                self.staging = None;
+                self.has_real_frame = false;
+            }
         }
     }
 }
@@ -182,6 +260,102 @@ unsafe fn open_duplication(
     Ok((device, context, duplication))
 }
 
+/// GDI `BitBlt` screen grabber used to seed static frames immediately on connect
+/// and to capture `Winlogon` / RDP desktops when DXGI duplication is unavailable.
+unsafe fn try_capture_gdi(disp: &DisplayInfo) -> Option<Vec<u8>> {
+    let _ = crate::lock_screen::sync_windows_thread_desktop();
+    let hdc_screen = GetDC(HWND::default());
+    if hdc_screen.is_invalid() {
+        return None;
+    }
+    let hdc_mem = CreateCompatibleDC(hdc_screen);
+    if hdc_mem.is_invalid() {
+        let _ = ReleaseDC(HWND::default(), hdc_screen);
+        return None;
+    }
+    let w = disp.width as i32;
+    let h = disp.height as i32;
+    let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
+    if hbm.is_invalid() {
+        let _ = DeleteDC(hdc_mem);
+        let _ = ReleaseDC(HWND::default(), hdc_screen);
+        return None;
+    }
+    let old = SelectObject(hdc_mem, hbm);
+    let blt_ok = BitBlt(
+        hdc_mem,
+        0,
+        0,
+        w,
+        h,
+        hdc_screen,
+        disp.x,
+        disp.y,
+        SRCCOPY | CAPTUREBLT,
+    )
+    .is_ok();
+    if !blt_ok {
+        let _ = SelectObject(hdc_mem, old);
+        let _ = DeleteObject(hbm);
+        let _ = DeleteDC(hdc_mem);
+        let _ = ReleaseDC(HWND::default(), hdc_screen);
+        return None;
+    }
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bgra = vec![0u8; (disp.width * disp.height * 4) as usize];
+    let lines = GetDIBits(
+        hdc_mem,
+        hbm,
+        0,
+        disp.height,
+        Some(bgra.as_mut_ptr() as *mut _),
+        &mut bmi,
+        DIB_RGB_COLORS,
+    );
+
+    let _ = SelectObject(hdc_mem, old);
+    let _ = DeleteObject(hbm);
+    let _ = DeleteDC(hdc_mem);
+    let _ = ReleaseDC(HWND::default(), hdc_screen);
+
+    if lines == 0 {
+        return None;
+    }
+
+    // Convert BGRA -> RGBA and verify the capture isn't an all-zero failed secure-desktop read
+    let mut non_zero = false;
+    for px in bgra.chunks_exact_mut(4) {
+        let b = px[0];
+        let g = px[1];
+        let r = px[2];
+        if (r | g | b) != 0 {
+            non_zero = true;
+        }
+        px[0] = r;
+        px[1] = g;
+        px[2] = b;
+        px[3] = 255;
+    }
+
+    if !non_zero && crate::lock_screen::is_host_session_locked() {
+        return None;
+    }
+    Some(bgra)
+}
+
 impl ScreenCapturer for DxgiCapturer {
     fn backend_name(&self) -> &'static str {
         "windows-dxgi-duplication"
@@ -209,34 +383,81 @@ impl ScreenCapturer for DxgiCapturer {
         let output_idx = entry.output_idx;
         let info = entry.info.clone();
 
+        self.active_display = index;
+        self.width = info.width;
+        self.height = info.height;
+        self.last_frame = vec![0u8; (self.width * self.height * 4) as usize];
+        self.invalidate_duplication();
+
         unsafe {
-            let (device, context, duplication) =
-                open_duplication(&self.factory, adapter_idx, output_idx)?;
-            self.device = device;
-            self.context = context;
-            self.duplication = duplication;
-            self.staging = None;
-            self.active_display = index;
-            self.width = info.width;
-            self.height = info.height;
-            self.last_frame = vec![0u8; (self.width * self.height * 4) as usize];
-            self.has_real_frame = false;
+            let _ = crate::lock_screen::sync_windows_thread_desktop();
+            if let Ok((device, context, duplication)) =
+                open_duplication(&self.factory, adapter_idx, output_idx)
+            {
+                self.device = Some(device);
+                self.context = Some(context);
+                self.duplication = Some(duplication);
+            }
             Ok(info)
         }
     }
 
     fn next_frame(&mut self) -> Result<CapturedFrame, CaptureError> {
+        let now_locked = crate::lock_screen::is_host_session_locked();
+        if now_locked != self.was_locked {
+            self.was_locked = now_locked;
+            // Desktop switched between Default and Winlogon: invalidate old DXGI handle so we rebind cleanly.
+            self.invalidate_duplication();
+            self.last_reopen_attempt = None;
+        }
+
+        if self.duplication.is_none() {
+            self.try_reopen_duplication();
+        }
+
+        let active_info = self.entries[self.active_display].info.clone();
+
+        if self.duplication.is_none() {
+            unsafe {
+                if let Some(rgba) = try_capture_gdi(&active_info) {
+                    self.last_frame = rgba.clone();
+                    self.has_real_frame = true;
+                    return Ok(CapturedFrame {
+                        width: self.width,
+                        height: self.height,
+                        timestamp_us: CapturedFrame::now_us(),
+                        rgba,
+                    });
+                }
+            }
+            if now_locked {
+                return Err(CaptureError::DesktopLocked);
+            }
+            return Err(CaptureError::CaptureFailed(
+                "DXGI and GDI desktop capture temporarily unavailable".into(),
+            ));
+        }
+
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            let timeout_ms = if self.has_real_frame { 16 } else { 250 };
+            let timeout_ms = if self.has_real_frame { 16 } else { 120 };
 
-            match self
+            let acq = self
                 .duplication
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
-            {
+                .as_ref()
+                .unwrap()
+                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource);
+
+            match acq {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    if !self.has_real_frame {
+                        if let Some(rgba) = try_capture_gdi(&active_info) {
+                            self.last_frame = rgba;
+                            self.has_real_frame = true;
+                        }
+                    }
                     return Ok(CapturedFrame {
                         width: self.width,
                         height: self.height,
@@ -245,17 +466,42 @@ impl ScreenCapturer for DxgiCapturer {
                     });
                 }
                 Err(e) => {
+                    // DXGI_ERROR_ACCESS_LOST / ACCESS_DENIED occurs on lock/unlock or UAC desktop switch.
+                    tracing::debug!("DXGI AcquireNextFrame lost access ({e}); scheduling automatic re-open");
+                    self.invalidate_duplication();
+                    self.last_reopen_attempt = None;
+                    if crate::lock_screen::is_host_session_locked() {
+                        return Err(CaptureError::DesktopLocked);
+                    }
                     return Err(CaptureError::CaptureFailed(format!(
-                        "AcquireNextFrame failed: {e}"
+                        "AcquireNextFrame desktop switch: {e}"
                     )));
                 }
             }
 
-            let res = resource
-                .ok_or_else(|| CaptureError::CaptureFailed("null desktop resource".into()))?;
-            let texture: ID3D11Texture2D = res
-                .cast()
-                .map_err(|e| CaptureError::CaptureFailed(format!("texture cast: {e}")))?;
+            let res = match resource {
+                Some(r) => r,
+                None => {
+                    let _ = self.duplication.as_ref().unwrap().ReleaseFrame();
+                    return Ok(CapturedFrame {
+                        width: self.width,
+                        height: self.height,
+                        timestamp_us: CapturedFrame::now_us(),
+                        rgba: self.last_frame.clone(),
+                    });
+                }
+            };
+
+            let texture: ID3D11Texture2D = match res.cast() {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = self.duplication.as_ref().unwrap().ReleaseFrame();
+                    return Err(CaptureError::CaptureFailed(format!("texture cast: {e}")));
+                }
+            };
+
+            let device = self.device.as_ref().unwrap();
+            let context = self.context.as_ref().unwrap();
 
             if self.staging.is_none() {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -265,21 +511,23 @@ impl ScreenCapturer for DxgiCapturer {
                 desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
                 desc.MiscFlags = 0;
                 let mut staging = None;
-                self.device
-                    .CreateTexture2D(&desc, None, Some(&mut staging))
-                    .map_err(|e| CaptureError::CaptureFailed(format!("CreateTexture2D: {e}")))?;
+                if let Err(e) = device.CreateTexture2D(&desc, None, Some(&mut staging)) {
+                    let _ = self.duplication.as_ref().unwrap().ReleaseFrame();
+                    return Err(CaptureError::CaptureFailed(format!("CreateTexture2D: {e}")));
+                }
                 self.staging = staging;
             }
 
             let staging = self.staging.as_ref().unwrap();
             let mut staging_desc = D3D11_TEXTURE2D_DESC::default();
             staging.GetDesc(&mut staging_desc);
-            self.context.CopyResource(staging, &texture);
+            context.CopyResource(staging, &texture);
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| CaptureError::CaptureFailed(format!("Map staging: {e}")))?;
+            if let Err(e) = context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) {
+                let _ = self.duplication.as_ref().unwrap().ReleaseFrame();
+                return Err(CaptureError::CaptureFailed(format!("Map staging: {e}")));
+            }
 
             let pitch = mapped.RowPitch as usize;
             let src_ptr = mapped.pData as *const u8;
@@ -297,13 +545,13 @@ impl ScreenCapturer for DxgiCapturer {
                         d[0] = s[2]; // R
                         d[1] = s[1]; // G
                         d[2] = s[0]; // B
-                        d[3] = 255;  // A
+                        d[3] = 255; // A
                     }
                 }
             }
 
-            self.context.Unmap(staging, 0);
-            let _ = self.duplication.ReleaseFrame();
+            context.Unmap(staging, 0);
+            let _ = self.duplication.as_ref().unwrap().ReleaseFrame();
             self.has_real_frame = true;
 
             Ok(CapturedFrame {

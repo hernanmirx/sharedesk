@@ -1,8 +1,11 @@
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
@@ -32,7 +35,7 @@ pub struct SignalingClient {
 
 impl SignalingClient {
     /// Connect to `sharedesk-server`'s `/ws` endpoint, complete Ed25519 challenge-response
-    /// authentication, and start background reader/writer + heartbeat tasks.
+    /// authentication, and start background reader/writer + heartbeat watchdog tasks.
     pub async fn connect(
         server_http_url: &str,
         identity: &DeviceIdentity,
@@ -40,9 +43,13 @@ impl SignalingClient {
         account_token: Option<String>,
     ) -> Result<Self> {
         let ws_url = http_to_ws_url(server_http_url);
-        let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
-            .await
-            .with_context(|| format!("failed to connect signaling WebSocket at {ws_url}"))?;
+        let (mut ws_stream, _) = timeout(
+            Duration::from_secs(12),
+            tokio_tungstenite::connect_async(&ws_url),
+        )
+        .await
+        .with_context(|| format!("timed out connecting signaling WebSocket at {ws_url}"))?
+        .with_context(|| format!("failed to connect signaling WebSocket at {ws_url}"))?;
 
         // Step 1: Send Hello
         let hello = ClientToServer::Hello {
@@ -57,7 +64,10 @@ impl SignalingClient {
             .await?;
 
         // Step 2: Receive AuthChallenge
-        let nonce_b64 = match recv_server_msg(&mut ws_stream).await? {
+        let nonce_b64 = match timeout(Duration::from_secs(10), recv_server_msg(&mut ws_stream))
+            .await
+            .context("timed out waiting for auth_challenge")??
+        {
             ServerToClient::AuthChallenge { nonce_b64 } => nonce_b64,
             ServerToClient::Error { message } => bail!("server rejected hello: {message}"),
             other => bail!("unexpected server handshake message: {other:?}"),
@@ -71,14 +81,18 @@ impl SignalingClient {
             .await?;
 
         // Step 4: Expect Registered { device_id, ice_servers }
-        let (device_id, ice_servers) = match recv_server_msg(&mut ws_stream).await? {
-            ServerToClient::Registered {
-                device_id,
-                ice_servers,
-            } => (device_id, ice_servers),
-            ServerToClient::Error { message } => bail!("server auth failed: {message}"),
-            other => bail!("unexpected post-auth message: {other:?}"),
-        };
+        let (device_id, ice_servers) =
+            match timeout(Duration::from_secs(10), recv_server_msg(&mut ws_stream))
+                .await
+                .context("timed out waiting for registered")??
+            {
+                ServerToClient::Registered {
+                    device_id,
+                    ice_servers,
+                } => (device_id, ice_servers),
+                ServerToClient::Error { message } => bail!("server auth failed: {message}"),
+                other => bail!("unexpected post-auth message: {other:?}"),
+            };
 
         info!(%device_id, "authenticated with ShareDesk signaling server");
 
@@ -86,10 +100,15 @@ impl SignalingClient {
         let (in_tx, in_rx) = mpsc::unbounded_channel::<ServerToClient>();
 
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        let epoch = Instant::now();
+        let last_rx_ms = Arc::new(AtomicU64::new(0));
+        let last_rx_writer = Arc::clone(&last_rx_ms);
 
-        // Writer + heartbeat loop
-        tokio::spawn(async move {
+        // Writer + heartbeat + half-open socket watchdog loop
+        let writer_handle = tokio::spawn(async move {
             let mut hb = tokio::time::interval(Duration::from_secs(15));
+            // Skip immediate first tick at t=0
+            hb.tick().await;
             loop {
                 tokio::select! {
                     Some(msg) = out_rx.recv() => {
@@ -103,10 +122,20 @@ impl SignalingClient {
                         }
                     }
                     _ = hb.tick() => {
+                        let now_ms = epoch.elapsed().as_millis() as u64;
+                        let seen_ms = last_rx_writer.load(Ordering::Relaxed);
+                        if now_ms.saturating_sub(seen_ms) > 42_000 {
+                            warn!("signaling server heartbeat watchdog expired (>42s without ack); reconnecting");
+                            let _ = ws_tx.close().await;
+                            break;
+                        }
                         if let Ok(text) = serde_json::to_string(&ClientToServer::Heartbeat) {
                             if ws_tx.send(Message::Text(text)).await.is_err() {
                                 break;
                             }
+                        }
+                        if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
+                            break;
                         }
                     }
                     else => break,
@@ -114,9 +143,28 @@ impl SignalingClient {
             }
         });
 
-        // Reader loop
+        // Reader loop (aborts writer immediately on EOF/timeout so `in_rx` closes cleanly)
         tokio::spawn(async move {
-            while let Some(Ok(frame)) = ws_rx.next().await {
+            loop {
+                let next_frame = timeout(Duration::from_secs(45), ws_rx.next()).await;
+                let frame = match next_frame {
+                    Ok(Some(Ok(f))) => f,
+                    Ok(Some(Err(err))) => {
+                        warn!("signaling WebSocket read error: {err}");
+                        break;
+                    }
+                    Ok(None) => {
+                        warn!("signaling WebSocket closed by server");
+                        break;
+                    }
+                    Err(_) => {
+                        warn!("signaling WebSocket idle read timeout (45s); forcing reconnect");
+                        break;
+                    }
+                };
+
+                last_rx_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+
                 match frame {
                     Message::Text(text) => match serde_json::from_str::<ServerToClient>(&text) {
                         Ok(ServerToClient::HeartbeatAck) => debug!("heartbeat ack"),
@@ -128,9 +176,11 @@ impl SignalingClient {
                         Err(err) => warn!("invalid server signaling json: {err}"),
                     },
                     Message::Close(_) => break,
+                    Message::Ping(_) | Message::Pong(_) => {}
                     _ => {}
                 }
             }
+            writer_handle.abort();
         });
 
         Ok(Self {

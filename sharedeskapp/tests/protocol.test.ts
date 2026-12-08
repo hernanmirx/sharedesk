@@ -17,7 +17,16 @@ import {
   verifyChallenge,
 } from '../src/crypto/identity';
 import { mapPointToNormalizedVideo } from '../src/protocol/coordinates';
-import { charToKeyCode } from '../src/protocol/keymap';
+import {
+  hasTurnRelayServer,
+  normalizeIceCandidateFields,
+  toRtcIceServers,
+} from '../src/protocol/ice';
+import {
+  INPUT_SENTINEL,
+  charToKeyCode,
+  computeIncrementalTextDiff,
+} from '../src/protocol/keymap';
 import type { DataChannelMessage } from '../src/protocol/types';
 
 test('Base64 and UTF-8 roundtrip', () => {
@@ -160,4 +169,80 @@ test('Direct touch coordinate mapping compensates for pillarbox and letterbox', 
   const clamped = mapPointToNormalizedVideo(50, 540, 2400, 1080, 1920, 1080);
   assert.equal(clamped.x, 0);
 });
+
+test('ICE candidate normalization fixes empty sdpMid from webrtc-rs and expands TURN UDP+TCP', () => {
+  assert.equal(normalizeIceCandidateFields('', '', null), null);
+
+  const fromRustHost = normalizeIceCandidateFields(
+    'candidate:1 1 UDP 2130706431 192.168.1.59 51234 typ host',
+    '',
+    null,
+  );
+  assert.deepEqual(fromRustHost, {
+    candidate: 'candidate:1 1 UDP 2130706431 192.168.1.59 51234 typ host',
+    sdpMid: '0',
+    sdpMLineIndex: 0,
+  });
+
+  const servers = [
+    {
+      urls: ['stun:sharedesk.mirx.com.ar:3478'],
+      username: null,
+      credential: null,
+    },
+    {
+      urls: ['turn:sharedesk.mirx.com.ar:3478'],
+      username: 'sharedesk',
+      credential: 'secret',
+    },
+  ];
+  assert.equal(hasTurnRelayServer(servers), true);
+
+  const rtcServers = toRtcIceServers(servers);
+  const turnEntry = rtcServers.find((s) => s.username === 'sharedesk');
+  assert.ok(turnEntry);
+  assert.deepEqual(turnEntry.urls, [
+    'turn:sharedesk.mirx.com.ar:3478?transport=udp',
+    'turn:sharedesk.mirx.com.ar:3478?transport=tcp',
+  ]);
+});
+
+test('Spanish es-ES InputEvent::Text JSON and IME incremental prefix-diff handle ñ, accents, symbols, and suggestions', () => {
+  const txtMsg: DataChannelMessage = {
+    Input: { Text: 'España-2026@mirx_#1?¿¡ñÑáéíóú€' },
+  };
+  assert.equal(
+    JSON.stringify(txtMsg),
+    '{"Input":{"Text":"España-2026@mirx_#1?¿¡ñÑáéíóú€"}}',
+  );
+
+  // 1. Typing ñ directly on Spanish phone keyboard
+  assert.deepEqual(
+    computeIncrementalTextDiff(INPUT_SENTINEL, `${INPUT_SENTINEL}ñ`),
+    { backspaces: 0, inserted: 'ñ' },
+  );
+
+  // 2. Pressing Backspace on empty input consumes 1 zero-width sentinel char -> 1 Backspace
+  assert.deepEqual(
+    computeIncrementalTextDiff(INPUT_SENTINEL, INPUT_SENTINEL.slice(1)),
+    { backspaces: 1, inserted: '' },
+  );
+
+  // 3. Long-press vowel replacement ('a' -> 'á')
+  assert.deepEqual(
+    computeIncrementalTextDiff(`${INPUT_SENTINEL}a`, `${INPUT_SENTINEL}á`),
+    { backspaces: 1, inserted: 'á' },
+  );
+
+  // 4. Spanish predictive suggestion replacement ('camion' -> 'camión ')
+  assert.deepEqual(
+    computeIncrementalTextDiff(
+      `${INPUT_SENTINEL}camion`,
+      `${INPUT_SENTINEL}camión `,
+    ),
+    { backspaces: 2, inserted: 'ón ' },
+  );
+});
+
+
 

@@ -65,6 +65,61 @@ export function charToKeyCode(char: string): MappedCharKey | null {
   return CHAR_MAP[ch] ?? null;
 }
 
+/**
+ * Zero-width sentinel prefix kept inside the mobile capture `<TextInput>` so:
+ * 1. Pressing Backspace on an empty line is always detected via `onChangeText` (no real `' '` space
+ *    that would trick Android Gboard into auto-accepting predictive word completions!).
+ * 2. Incremental prefix-diffing handles Spanish `ñ`, accents (`áéíóú`), dead-key replacements,
+ *    and predictive suggestion chips cleanly without race conditions.
+ */
+export const INPUT_SENTINEL = '\u200B\u200B\u200B\u200B\u200B\u200B\u200B\u200B';
+
+export interface IncrementalTextDiff {
+  backspaces: number;
+  inserted: string;
+}
+
+export function computeIncrementalTextDiff(
+  prev: string,
+  next: string,
+): IncrementalTextDiff {
+  const prevChars = Array.from(prev);
+  const nextChars = Array.from(next);
+
+  let prefix = 0;
+  while (
+    prefix < prevChars.length &&
+    prefix < nextChars.length &&
+    prevChars[prefix] === nextChars[prefix]
+  ) {
+    prefix += 1;
+  }
+
+  const backspaces = prevChars.length - prefix;
+  const inserted = nextChars
+    .slice(prefix)
+    .join('')
+    .replace(/\u200B/g, '');
+
+  return { backspaces, inserted };
+}
+
+export const SPANISH_QUICK_CHARS: string[] = [
+  'ñ',
+  'Ñ',
+  '@',
+  '-',
+  '_',
+  '/',
+  '?',
+  '¿',
+  '¡',
+  '\\',
+  '|',
+  '~',
+  '€',
+];
+
 export interface ShortcutCombo {
   id: string;
   label: string;

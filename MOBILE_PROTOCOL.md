@@ -89,8 +89,10 @@ Todos los mensajes son JSON con `"type"` en `snake_case`:
   - `{"Input":{"MouseButton":{"button":"Left","pressed":true}}}`
 - **Rueda / scroll:**
   - `{"Input":{"MouseWheel":{"dx":0,"dy":-3}}}`
-- **Teclado (`KeyCode` como `A`..`Z`, `Digit0`..`Digit9`, `Enter`, `Escape`, `Backspace`, `Tab`, `Space`, `ControlLeft`, `AltLeft`, `ShiftLeft`, `SuperLeft`, `F1`..`F12`, `ArrowUp`/`Down`/`Left`/`Right`):**
+- **Teclado físico / atajos (`KeyCode` como `A`..`Z`, `Digit0`..`Digit9`, `Enter`, `Escape`, `Backspace`, `Tab`, `Space`, `ControlLeft`, `AltLeft`, `ShiftLeft`, `SuperLeft`, `F1`..`F12`, `ArrowUp`/`Down`/`Left`/`Right`):**
   - `{"Input":{"Key":{"code":"Enter","pressed":true}}}`
+- **Texto UTF-8 respetando distribución del Host (`es-ES` Español España, `latam`, `us` y `KEYEVENTF_UNICODE` en Windows — soporta `ñ`, `Ñ`, tildes `áéíóú`, `@`, `-`, `_`, `/`, `?`, `¿`, `¡`, `<`, `>`, `€`, etc.):**
+  - `{"Input":{"Text":"España-2026@mirx_#1?"}}`
 - **Cambiar monitor remoto:**
   - `{"SelectDisplay":1}`
 - **Enviar portapapeles:**
@@ -98,5 +100,6 @@ Todos los mensajes son JSON con `"type"` en `snake_case`:
 - **Mensajes recibidos del Host:**
   - `{"DisplayList":[{"index":0,"name":"Monitor 1","width":1920,"height":1080,"x":0,"y":0,"is_primary":true}]}`
   - `{"ActiveDisplay":0}`
-  - `{"Telemetry":{"width":1920,"height":1080,"encoder_name":"gst-vaapi-zerocopy (vah264enc)","capture_fps":60.0,"encode_ms":0.5,"bitrate_kbps":6000,"zero_copy_gpu":true,"active_display":0}}`
+  - `{"Telemetry":{"width":1920,"height":1080,"encoder_name":"gst-vaapi-zerocopy (vah264enc)","capture_fps":60.0,"encode_ms":0.5,"bitrate_kbps":6000,"zero_copy_gpu":true,"active_display":0,"host_locked":false,"can_remote_unlock":true}}`
+
 

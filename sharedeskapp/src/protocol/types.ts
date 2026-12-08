@@ -250,7 +250,7 @@ export type KeyCode =
   | 'Digit0' | 'Digit1' | 'Digit2' | 'Digit3' | 'Digit4'
   | 'Digit5' | 'Digit6' | 'Digit7' | 'Digit8' | 'Digit9'
   | 'Enter' | 'Escape' | 'Backspace' | 'Tab' | 'Space'
-  | 'Minus' | 'Equal' | 'BracketLeft' | 'BracketRight' | 'Backslash'
+  | 'Minus' | 'Equal' | 'BracketLeft' | 'BracketRight' | 'Backslash' | 'IntlBackslash'
   | 'Semicolon' | 'Quote' | 'Grave' | 'Comma' | 'Period' | 'Slash'
   | 'CapsLock'
   | 'F1' | 'F2' | 'F3' | 'F4' | 'F5' | 'F6' | 'F7' | 'F8' | 'F9' | 'F10' | 'F11' | 'F12'
@@ -266,6 +266,7 @@ export type InputEvent =
   | { MouseButton: { button: MouseButton; pressed: boolean } }
   | { MouseWheel: { dx: number; dy: number } }
   | { Key: { code: KeyCode; pressed: boolean } }
+  | { Text: string }
   | 'ReleaseAllKeys';
 
 export interface DisplayInfo {
@@ -287,6 +288,8 @@ export interface HostTelemetry {
   bitrate_kbps: number;
   zero_copy_gpu: boolean;
   active_display: number;
+  host_locked?: boolean;
+  can_remote_unlock?: boolean;
 }
 
 export type DataChannelMessage =

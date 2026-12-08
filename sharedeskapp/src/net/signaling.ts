@@ -25,8 +25,9 @@ type StateListener = (snapshot: SignalingSnapshot) => void;
 type MessageListener = (msg: ServerToClient) => void;
 
 const HEARTBEAT_INTERVAL_MS = 15_000;
+const HEARTBEAT_TIMEOUT_MS = 40_000;
 const BASE_RECONNECT_MS = 1_500;
-const MAX_RECONNECT_MS = 15_000;
+const MAX_RECONNECT_MS = 12_000;
 
 export class SignalingClient {
   private identity: DeviceIdentity;
@@ -39,6 +40,7 @@ export class SignalingClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private manualClose = false;
+  private lastInboundTs = 0;
 
   private state: SignalingState = 'disconnected';
   private iceServers: IceServerConfig[] = [];
@@ -207,6 +209,7 @@ export class SignalingClient {
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
+      this.lastInboundTs = Date.now();
       this.setState('authenticating', null);
       this.send({
         type: 'hello',
@@ -220,6 +223,7 @@ export class SignalingClient {
 
     ws.onmessage = (event) => {
       if (this.ws !== ws) return;
+      this.lastInboundTs = Date.now();
       if (typeof event.data !== 'string') return;
       let msg: ServerToClient;
       try {
@@ -287,8 +291,18 @@ export class SignalingClient {
 
   private startHeartbeat(): void {
     this.stopHeartbeat();
+    this.lastInboundTs = Date.now();
     this.heartbeatTimer = setInterval(() => {
-      this.send({ type: 'heartbeat' });
+      if (
+        this.lastInboundTs > 0 &&
+        Date.now() - this.lastInboundTs > HEARTBEAT_TIMEOUT_MS
+      ) {
+        this.reconnectNow();
+        return;
+      }
+      if (!this.send({ type: 'heartbeat' })) {
+        this.reconnectNow();
+      }
     }, HEARTBEAT_INTERVAL_MS);
   }
 

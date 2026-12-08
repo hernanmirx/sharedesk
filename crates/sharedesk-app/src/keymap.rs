@@ -81,3 +81,37 @@ pub fn egui_key_to_keycode(key: Key) -> Option<KeyCode> {
     })
 }
 
+/// Returns `true` for navigation, editing, and function keys that do not emit printable
+/// characters through `egui::Event::Text` and should always be sent as `InputEvent::Key`.
+pub fn is_non_text_control_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Enter
+            | Key::Escape
+            | Key::Backspace
+            | Key::Tab
+            | Key::F1
+            | Key::F2
+            | Key::F3
+            | Key::F4
+            | Key::F5
+            | Key::F6
+            | Key::F7
+            | Key::F8
+            | Key::F9
+            | Key::F10
+            | Key::F11
+            | Key::F12
+            | Key::Insert
+            | Key::Home
+            | Key::PageUp
+            | Key::Delete
+            | Key::End
+            | Key::PageDown
+            | Key::ArrowRight
+            | Key::ArrowLeft
+            | Key::ArrowDown
+            | Key::ArrowUp
+    )
+}
+

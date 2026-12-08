@@ -215,6 +215,10 @@ export const SettingsScreen: React.FC = () => {
           {identity?.publicKeyB64 ?? 'Generando...'}
         </Text>
       </View>
+
+      <Text style={styles.versionFooter}>
+        ShareDesk Mobile v1.1.0 · WebRTC P2P + TURN TCP/UDP 4G
+      </Text>
     </ScrollView>
   );
 };
@@ -323,6 +327,12 @@ const styles = StyleSheet.create({
     color: COLORS.textSecondary,
     fontSize: 12,
     fontFamily: 'monospace',
+  },
+  versionFooter: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    textAlign: 'center',
+    paddingVertical: 8,
   },
 });
 

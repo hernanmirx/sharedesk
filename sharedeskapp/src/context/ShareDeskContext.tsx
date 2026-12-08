@@ -9,11 +9,16 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { ShareDeskApiClient, normalizeServerUrl } from '../api/client';
 import { DeviceIdentity } from '../crypto/identity';
 import { SignalingClient, SignalingSnapshot } from '../net/signaling';
-import { ViewerHudStats, WebRtcViewerSession } from '../net/webrtcViewer';
+import {
+  IceTransportMode,
+  ViewerHudStats,
+  WebRtcViewerSession,
+  hasTurnRelayServer,
+} from '../net/webrtcViewer';
 import {
   AppSettings,
   DEFAULT_SETTINGS,
@@ -39,7 +44,7 @@ export interface ActiveRemoteSession {
   sessionId: string | null;
   targetId: number;
   targetLabel: string;
-  phase: 'requesting' | 'negotiating' | 'connected';
+  phase: 'requesting' | 'negotiating' | 'retrying_relay' | 'connected';
   streamUrl: string | null;
   stats: ViewerHudStats;
   displays: DisplayInfo[];
@@ -51,9 +56,18 @@ export interface ActiveRemoteSession {
 interface PendingConnect {
   targetId: number;
   targetLabel: string;
+  transportMode: IceTransportMode;
   timeoutId: ReturnType<typeof setTimeout>;
   resolve: () => void;
   reject: (err: Error) => void;
+}
+
+interface LastDialParams {
+  targetId: number;
+  password: string;
+  targetLabel: string;
+  quality: StreamQuality;
+  transportMode: IceTransportMode;
 }
 
 interface ShareDeskContextValue {
@@ -88,6 +102,7 @@ const ShareDeskContext = createContext<ShareDeskContextValue | null>(null);
 const INITIAL_HUD_STATS: ViewerHudStats = {
   connectionState: 'connecting',
   iceState: 'new',
+  transportMode: 'all',
   dataChannelOpen: false,
   rttMs: 0,
   decodeFps: 0,
@@ -124,6 +139,7 @@ export const ShareDeskProvider: React.FC<{ children: React.ReactNode }> = ({
   const viewerRef = useRef<WebRtcViewerSession | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
   const pendingConnectRef = useRef<PendingConnect | null>(null);
+  const lastDialRef = useRef<LastDialParams | null>(null);
   const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
 
   const [signalingSnap, setSignalingSnap] = useState<SignalingSnapshot>({
@@ -158,6 +174,65 @@ export const ShareDeskProvider: React.FC<{ children: React.ReactNode }> = ({
     [],
   );
 
+  const triggerRelayFallbackRetry = useCallback((dial: LastDialParams) => {
+    const sig = signalingRef.current;
+    if (!sig || sig.getSnapshot().state !== 'online') {
+      return false;
+    }
+
+    const relayDial: LastDialParams = {
+      ...dial,
+      transportMode: 'relay',
+    };
+    lastDialRef.current = relayDial;
+
+    const muted = !relayDial.quality.enable_audio;
+    setActiveSession({
+      sessionId: null,
+      targetId: relayDial.targetId,
+      targetLabel: relayDial.targetLabel,
+      phase: 'retrying_relay',
+      streamUrl: null,
+      stats: { ...INITIAL_HUD_STATS, transportMode: 'relay' },
+      displays: [],
+      activeDisplay: 0,
+      audioMuted: muted,
+      lastRemoteClipboard: null,
+    });
+
+    const timeoutId = setTimeout(() => {
+      if (pendingConnectRef.current?.targetId === relayDial.targetId) {
+        pendingConnectRef.current = null;
+        setActiveSession(null);
+        setLastSessionError(
+          'El equipo remoto no respondió al reintento por TURN relay (timeout 15 s).',
+        );
+      }
+    }, 15_000);
+
+    pendingConnectRef.current = {
+      targetId: relayDial.targetId,
+      targetLabel: relayDial.targetLabel,
+      transportMode: 'relay',
+      timeoutId,
+      resolve: () => {},
+      reject: () => {},
+    };
+
+    const sent = sig.requestSession(
+      relayDial.targetId,
+      relayDial.password,
+      relayDial.quality,
+    );
+    if (!sent) {
+      clearTimeout(timeoutId);
+      pendingConnectRef.current = null;
+      setActiveSession(null);
+      return false;
+    }
+    return true;
+  }, []);
+
   const handleSignalingMessage = useCallback(
     (msg: ServerToClient) => {
       switch (msg.type) {
@@ -173,14 +248,16 @@ export const ShareDeskProvider: React.FC<{ children: React.ReactNode }> = ({
 
           activeSessionIdRef.current = msg.session_id;
           const muted = !settingsRef.current.enableAudio;
+          const transportMode = pending.transportMode;
+          const iceServers = sig.getSnapshot().iceServers;
 
           setActiveSession({
             sessionId: msg.session_id,
             targetId: msg.host_device_id,
             targetLabel: pending.targetLabel,
-            phase: 'negotiating',
+            phase: transportMode === 'relay' ? 'retrying_relay' : 'negotiating',
             streamUrl: null,
-            stats: { ...INITIAL_HUD_STATS },
+            stats: { ...INITIAL_HUD_STATS, transportMode },
             displays: [],
             activeDisplay: 0,
             audioMuted: muted,
@@ -189,9 +266,10 @@ export const ShareDeskProvider: React.FC<{ children: React.ReactNode }> = ({
 
           const viewer = new WebRtcViewerSession({
             sessionId: msg.session_id,
-            iceServers: sig.getSnapshot().iceServers,
+            iceServers,
             signaling: sig,
             initialMuted: muted,
+            iceTransportPolicy: transportMode,
             callbacks: {
               onStreamReady: (streamUrl) => {
                 setActiveSession((prev) => {
@@ -199,20 +277,34 @@ export const ShareDeskProvider: React.FC<{ children: React.ReactNode }> = ({
                   return {
                     ...prev,
                     streamUrl,
-                    phase: streamUrl ? 'connected' : prev.phase,
                   };
                 });
               },
               onStatsUpdate: (stats) => {
                 setActiveSession((prev) => {
                   if (!prev || prev.sessionId !== msg.session_id) return prev;
-                  return { ...prev, stats };
+                  const transportReady =
+                    stats.connectionState === 'connected' ||
+                    stats.iceState === 'connected' ||
+                    stats.iceState === 'completed' ||
+                    stats.dataChannelOpen ||
+                    stats.framesDecoded > 0;
+                  return {
+                    ...prev,
+                    stats,
+                    phase: transportReady ? 'connected' : prev.phase,
+                  };
                 });
               },
               onDisplaysUpdate: (displays, activeDisplay) => {
                 setActiveSession((prev) => {
                   if (!prev || prev.sessionId !== msg.session_id) return prev;
-                  return { ...prev, displays, activeDisplay };
+                  return {
+                    ...prev,
+                    displays,
+                    activeDisplay,
+                    phase: 'connected',
+                  };
                 });
               },
               onRemoteClipboard: (text) => {
@@ -222,22 +314,47 @@ export const ShareDeskProvider: React.FC<{ children: React.ReactNode }> = ({
                   return { ...prev, lastRemoteClipboard: text };
                 });
               },
-              onClosed: (reason) => {
-                console.log('[ShareDesk] Viewer closed:', reason);
-                if (activeSessionIdRef.current === msg.session_id) {
-                  activeSessionIdRef.current = null;
-                  viewerRef.current = null;
-                  if (
-                    reason &&
-                    reason !== 'viewer disconnected' &&
-                    reason !== 'cancelled by user' &&
-                    reason !== 'viewer back button' &&
-                    reason !== 'starting new session'
-                  ) {
-                    setLastSessionError(`Conexión cerrada: ${reason}`);
-                  }
-                  setActiveSession(null);
+              onClosed: (reason, meta) => {
+                console.log('[ShareDesk] Viewer closed:', reason, meta);
+                if (activeSessionIdRef.current !== msg.session_id) {
+                  return;
                 }
+                activeSessionIdRef.current = null;
+                viewerRef.current = null;
+                sig.endSession(msg.session_id, reason);
+
+                // Automatic 4G/CGNAT recovery: if standard ICE ('all') failed before connecting
+                // and TURN relay servers are configured, seamlessly retry via pure TURN relay!
+                const dial = lastDialRef.current;
+                if (
+                  meta?.iceFailed &&
+                  !meta.everConnected &&
+                  dial &&
+                  dial.transportMode === 'all' &&
+                  hasTurnRelayServer(iceServers)
+                ) {
+                  console.log(
+                    '[ShareDesk] Standard ICE failed; retrying automatically via TURN relay...',
+                  );
+                  if (triggerRelayFallbackRetry(dial)) {
+                    return;
+                  }
+                }
+
+                if (
+                  reason &&
+                  reason !== 'viewer disconnected' &&
+                  reason !== 'cancelled by user' &&
+                  reason !== 'viewer back button' &&
+                  reason !== 'starting new session'
+                ) {
+                  const turnHint =
+                    meta?.iceFailed && !hasTurnRelayServer(iceServers)
+                      ? ' — En 4G/Internet activa coturn (--turn) en sharedesk-server.'
+                      : '';
+                  setLastSessionError(`Conexión cerrada: ${reason}${turnHint}`);
+                }
+                setActiveSession(null);
               },
             },
           });
@@ -317,7 +434,7 @@ export const ShareDeskProvider: React.FC<{ children: React.ReactNode }> = ({
           break;
       }
     },
-    [teardownViewer],
+    [teardownViewer, triggerRelayFallbackRetry],
   );
 
   // Bootstrap identity, account, settings, and WebSocket signaling
@@ -365,8 +482,18 @@ export const ShareDeskProvider: React.FC<{ children: React.ReactNode }> = ({
 
     void init();
 
+    // Reconnect signaling immediately whenever the mobile app returns to foreground
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active' && signalingRef.current) {
+        if (signalingRef.current.getSnapshot().state !== 'online') {
+          signalingRef.current.reconnectNow();
+        }
+      }
+    });
+
     return () => {
       mounted = false;
+      appStateSub.remove();
       unsubState?.();
       unsubMsg?.();
       teardownViewer(true, 'app closed');
@@ -415,8 +542,9 @@ export const ShareDeskProvider: React.FC<{ children: React.ReactNode }> = ({
       setLastSessionError(null);
       const sig = signalingRef.current;
       if (!sig || sig.getSnapshot().state !== 'online') {
+        sig?.reconnectNow();
         throw new Error(
-          'Sin conexión con el servidor de señalización. Verificá tu red e intentá de nuevo.',
+          'Reconectando con el servidor de señalización. Esperá 2 segundos e intentá de nuevo.',
         );
       }
 
@@ -436,6 +564,14 @@ export const ShareDeskProvider: React.FC<{ children: React.ReactNode }> = ({
         };
 
       const targetLabel = params.alias?.trim() || `Equipo ${params.targetId}`;
+
+      lastDialRef.current = {
+        targetId: params.targetId,
+        password: params.password,
+        targetLabel,
+        quality: presetQuality,
+        transportMode: 'all',
+      };
 
       setActiveSession({
         sessionId: null,
@@ -466,6 +602,7 @@ export const ShareDeskProvider: React.FC<{ children: React.ReactNode }> = ({
         pendingConnectRef.current = {
           targetId: params.targetId,
           targetLabel,
+          transportMode: 'all',
           timeoutId,
           resolve,
           reject,
@@ -489,6 +626,7 @@ export const ShareDeskProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const disconnectRemote = useCallback(
     (reason: string = 'viewer disconnected') => {
+      lastDialRef.current = null;
       teardownViewer(true, reason);
     },
     [teardownViewer],
@@ -569,4 +707,3 @@ export function useShareDesk(): ShareDeskContextValue {
   }
   return ctx;
 }
-

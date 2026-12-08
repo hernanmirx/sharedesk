@@ -12,9 +12,12 @@ import {
 } from 'react-native';
 import {
   FUNCTION_KEYS,
+  INPUT_SENTINEL,
   QUICK_SHORTCUTS,
+  SPANISH_QUICK_CHARS,
   SPECIAL_KEYS,
   charToKeyCode,
+  computeIncrementalTextDiff,
 } from '../protocol/keymap';
 import { KeyCode } from '../protocol/types';
 import { COLORS } from '../theme/colors';
@@ -25,7 +28,7 @@ interface KeyboardOverlayProps {
   onKey: (code: KeyCode, pressed: boolean) => void;
   onKeyTap: (code: KeyCode) => void;
   onKeyCombo: (codes: KeyCode[]) => void;
-  onSendClipboardText: (text: string) => void;
+  onSendText: (text: string) => void;
 }
 
 type StickyModKey = 'ControlLeft' | 'AltLeft' | 'ShiftLeft' | 'SuperLeft';
@@ -43,10 +46,11 @@ export const KeyboardOverlay: React.FC<KeyboardOverlayProps> = ({
   onKey,
   onKeyTap,
   onKeyCombo,
-  onSendClipboardText,
+  onSendText,
 }) => {
   const inputRef = useRef<TextInput | null>(null);
-  const [buffer, setBuffer] = useState(' ');
+  const bufferRef = useRef<string>(INPUT_SENTINEL);
+  const [buffer, setBuffer] = useState<string>(INPUT_SENTINEL);
   const [showFnRow, setShowFnRow] = useState(false);
   const [stickyMods, setStickyMods] = useState<Record<StickyModKey, boolean>>({
     ControlLeft: false,
@@ -55,8 +59,14 @@ export const KeyboardOverlay: React.FC<KeyboardOverlayProps> = ({
     SuperLeft: false,
   });
 
+  const resetBuffer = () => {
+    bufferRef.current = INPUT_SENTINEL;
+    setBuffer(INPUT_SENTINEL);
+  };
+
   useEffect(() => {
     if (visible) {
+      resetBuffer();
       const t = setTimeout(() => inputRef.current?.focus(), 100);
       return () => clearTimeout(t);
     }
@@ -67,6 +77,9 @@ export const KeyboardOverlay: React.FC<KeyboardOverlayProps> = ({
 
   const activeModifiers = (): StickyModKey[] =>
     (Object.keys(stickyMods) as StickyModKey[]).filter((k) => stickyMods[k]);
+
+  const hasShortcutModifier = (): boolean =>
+    stickyMods.ControlLeft || stickyMods.AltLeft || stickyMods.SuperLeft;
 
   const releaseStickyMods = () => {
     const active = activeModifiers();
@@ -95,44 +108,86 @@ export const KeyboardOverlay: React.FC<KeyboardOverlayProps> = ({
     releaseStickyMods();
   };
 
-  const handleTextChange = (nextText: string) => {
-    // Keep a single sentinel space so Backspace can always be detected reliably
-    if (nextText.length < buffer.length) {
-      const count = buffer.length - nextText.length;
-      for (let i = 0; i < count; i++) {
-        sendKeyWithSticky('Backspace');
+  const emitTypedText = (rawText: string) => {
+    if (!rawText) return;
+
+    // If Ctrl / Alt / Win is toggled on in the top bar (e.g. Ctrl + C), send physical KeyCode
+    if (hasShortcutModifier()) {
+      for (const ch of Array.from(rawText)) {
+        const mapped = charToKeyCode(ch);
+        if (mapped) {
+          onKeyTap(mapped.code);
+        }
       }
-      setBuffer(' ');
+      releaseStickyMods();
       return;
     }
 
-    const added = nextText.slice(buffer.length);
-    for (const ch of added) {
-      const mapped = charToKeyCode(ch);
-      if (mapped) {
-        const needsShift = mapped.shift && !stickyMods.ShiftLeft;
-        if (needsShift) onKey('ShiftLeft', true);
-        onKeyTap(mapped.code);
-        if (needsShift) onKey('ShiftLeft', false);
-        releaseStickyMods();
-      } else if (ch.trim().length > 0) {
-        // Fallback for accented / Unicode characters: send via remote clipboard
-        onSendClipboardText(ch);
+    const normalized = rawText
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/[\u201C\u201D]/g, '"')
+      .replace(/[\u2013\u2014]/g, '-');
+    const effective = stickyMods.ShiftLeft
+      ? normalized.toUpperCase()
+      : normalized;
+    if (stickyMods.ShiftLeft) {
+      releaseStickyMods();
+    }
+
+    // Split on newlines so Enter always triggers an actual Enter key press
+    const parts = effective.split(/\r\n|\n|\r/);
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!;
+      if (part.length > 0) {
+        onSendText(part);
+      }
+      if (i < parts.length - 1) {
+        onKeyTap('Enter');
       }
     }
-    setBuffer(' ');
+  };
+
+  const handleTextChange = (nextText: string) => {
+    const prevText = bufferRef.current;
+    const { backspaces, inserted } = computeIncrementalTextDiff(
+      prevText,
+      nextText,
+    );
+
+    for (let i = 0; i < backspaces; i++) {
+      sendKeyWithSticky('Backspace');
+    }
+
+    if (inserted.length > 0) {
+      emitTypedText(inserted);
+    }
+
+    // Keep invisible sentinel replenished without interrupting active word composition
+    if (
+      nextText.length < 3 ||
+      inserted.includes('\n') ||
+      (nextText.length > 64 && nextText.endsWith(' '))
+    ) {
+      resetBuffer();
+    } else {
+      bufferRef.current = nextText;
+      setBuffer(nextText);
+    }
   };
 
   const handleKeyPress = (key: string) => {
-    if (key === 'Backspace') {
+    if (key === 'Backspace' && bufferRef.current.length === 0) {
       sendKeyWithSticky('Backspace');
+      resetBuffer();
     } else if (key === 'Enter') {
       sendKeyWithSticky('Enter');
+      resetBuffer();
     }
   };
 
   const handleClose = () => {
     releaseStickyMods();
+    resetBuffer();
     inputRef.current?.blur();
     onClose();
   };
@@ -144,7 +199,7 @@ export const KeyboardOverlay: React.FC<KeyboardOverlayProps> = ({
       pointerEvents="box-none"
     >
       <View style={styles.panel}>
-        {/* Row 1: Modifiers + Quick Shortcuts + Close */}
+        {/* Row 1: Modifiers + Spanish Quick Symbols + Shortcuts + Close */}
         <View style={styles.topBar}>
           <ScrollView
             horizontal
@@ -171,6 +226,21 @@ export const KeyboardOverlay: React.FC<KeyboardOverlayProps> = ({
                 </Pressable>
               );
             })}
+
+            <View style={styles.divider} />
+
+            {SPANISH_QUICK_CHARS.map((ch) => (
+              <Pressable
+                key={ch}
+                onPress={() => emitTypedText(ch)}
+                style={({ pressed }) => [
+                  styles.keyBtn,
+                  pressed && styles.keyBtnPressed,
+                ]}
+              >
+                <Text style={styles.keyText}>{ch}</Text>
+              </Pressable>
+            ))}
 
             <View style={styles.divider} />
 
@@ -256,7 +326,10 @@ export const KeyboardOverlay: React.FC<KeyboardOverlayProps> = ({
             </Pressable>
 
             <Pressable
-              onPress={() => sendKeyWithSticky('Enter')}
+              onPress={() => {
+                sendKeyWithSticky('Enter');
+                resetBuffer();
+              }}
               style={[styles.keyBtn, { backgroundColor: COLORS.primaryMuted }]}
             >
               <Text style={[styles.keyText, { color: COLORS.primary }]}>
@@ -265,18 +338,24 @@ export const KeyboardOverlay: React.FC<KeyboardOverlayProps> = ({
             </Pressable>
           </ScrollView>
 
-          {/* Compact native keyboard capture input */}
+          {/* Native Spanish keyboard capture input (zero-width sentinel + no smart-quote mangling) */}
           <TextInput
             ref={inputRef}
             value={buffer}
             onChangeText={handleTextChange}
             onKeyPress={(e) => handleKeyPress(e.nativeEvent.key)}
-            onSubmitEditing={() => sendKeyWithSticky('Enter')}
+            onSubmitEditing={() => {
+              sendKeyWithSticky('Enter');
+              resetBuffer();
+            }}
             autoCapitalize="none"
             autoCorrect={false}
             spellCheck={false}
+            autoComplete="off"
+            importantForAutofill="no"
             blurOnSubmit={false}
-            placeholder="Escribir..."
+            caretHidden
+            placeholder="Teclado ES..."
             placeholderTextColor={COLORS.textMuted}
             style={styles.captureInput}
           />
@@ -397,8 +476,7 @@ const styles = StyleSheet.create({
     borderColor: COLORS.primary,
     borderRadius: 8,
     paddingHorizontal: 8,
-    color: COLORS.text,
+    color: 'transparent',
     fontSize: 12,
   },
 });
-

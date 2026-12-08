@@ -2,7 +2,7 @@
   "expo": {
     "name": "ShareDesk",
     "slug": "sharedeskapp",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
@@ -15,7 +15,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "ar.com.mirx.sharedesk",
-      "buildNumber": "1",
+      "buildNumber": "2",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
         "NSLocalNetworkUsageDescription": "ShareDesk utiliza la red local para conexiones WebRTC P2P de baja latencia con tus equipos.",
@@ -26,7 +26,7 @@
     },
     "android": {
       "package": "ar.com.mirx.sharedesk",
-      "versionCode": 1,
+      "versionCode": 2,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#347ED2"

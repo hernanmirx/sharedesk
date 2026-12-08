@@ -11,7 +11,7 @@ use sharedesk_proto::{
 };
 
 use crate::engine::{EngineEvent, EngineHandle, UiCommand};
-use crate::keymap::egui_key_to_keycode;
+use crate::keymap::{egui_key_to_keycode, is_non_text_control_key};
 
 struct ActiveViewerUi {
     host_device_id: DeviceId,
@@ -39,6 +39,8 @@ pub struct ShareDeskApp {
     temp_password: String,
     unattended_password_input: String,
     has_unattended_password: bool,
+    #[allow(dead_code)]
+    windows_service_active: bool,
 
     // Quick connect form
     target_id_input: String,
@@ -70,6 +72,8 @@ impl ShareDeskApp {
         temp_password: String,
         has_unattended_password: bool,
         gpu_summary: String,
+        #[allow(dead_code)]
+    windows_service_active: bool,
     ) -> Self {
         Self {
             engine,
@@ -82,6 +86,7 @@ impl ShareDeskApp {
             temp_password,
             unattended_password_input: String::new(),
             has_unattended_password,
+            windows_service_active,
             target_id_input: String::new(),
             target_password_input: String::new(),
             quality: StreamQuality::default(),
@@ -109,9 +114,13 @@ impl ShareDeskApp {
                     self.server_online = true;
                     self.ice_count = ice_count;
                     self.status_banner = Some((
-                        format!("Conectado al servidor · ID {} listo", device_id),
+                        format!("Conectado al servidor · ID {} siempre en línea", device_id),
                         false,
                     ));
+                }
+                EngineEvent::ServerDisconnected(msg) => {
+                    self.server_online = false;
+                    self.status_banner = Some((msg, true));
                 }
                 EngineEvent::ServerError(msg) => {
                     self.status_banner = Some((msg, true));
@@ -427,19 +436,83 @@ impl ShareDeskApp {
                                             }
                                         }
                                     }
+                                    egui::Event::Text(text) => {
+                                        if !viewer.relative_mouse {
+                                            let filtered: String = text
+                                                .chars()
+                                                .filter(|&c| !c.is_control())
+                                                .collect();
+                                            if !filtered.is_empty() {
+                                                input_events.push(InputEvent::Text(filtered));
+                                            }
+                                        }
+                                    }
                                     egui::Event::Key {
                                         key,
                                         pressed,
-                                        repeat: false,
+                                        repeat,
+                                        modifiers,
                                         ..
                                     } => {
-                                        if *key == egui::Key::F9 && *pressed {
+                                        if *key == egui::Key::F9 && *pressed && !*repeat {
                                             viewer.show_hud = !viewer.show_hud;
                                         } else if let Some(code) = egui_key_to_keycode(*key) {
-                                            input_events.push(InputEvent::Key {
-                                                code,
-                                                pressed: *pressed,
-                                            });
+                                            let is_shortcut = modifiers.ctrl
+                                                || modifiers.command
+                                                || (modifiers.alt && !modifiers.shift);
+                                            if viewer.relative_mouse || is_non_text_control_key(*key) {
+                                                if !*repeat || is_non_text_control_key(*key) {
+                                                    input_events.push(InputEvent::Key {
+                                                        code,
+                                                        pressed: *pressed,
+                                                    });
+                                                }
+                                            } else if is_shortcut && *pressed && !*repeat {
+                                                if modifiers.ctrl || modifiers.command {
+                                                    input_events.push(InputEvent::Key {
+                                                        code: sharedesk_proto::KeyCode::ControlLeft,
+                                                        pressed: true,
+                                                    });
+                                                }
+                                                if modifiers.alt {
+                                                    input_events.push(InputEvent::Key {
+                                                        code: sharedesk_proto::KeyCode::AltLeft,
+                                                        pressed: true,
+                                                    });
+                                                }
+                                                if modifiers.shift {
+                                                    input_events.push(InputEvent::Key {
+                                                        code: sharedesk_proto::KeyCode::ShiftLeft,
+                                                        pressed: true,
+                                                    });
+                                                }
+                                                input_events.push(InputEvent::Key {
+                                                    code,
+                                                    pressed: true,
+                                                });
+                                                input_events.push(InputEvent::Key {
+                                                    code,
+                                                    pressed: false,
+                                                });
+                                                if modifiers.shift {
+                                                    input_events.push(InputEvent::Key {
+                                                        code: sharedesk_proto::KeyCode::ShiftLeft,
+                                                        pressed: false,
+                                                    });
+                                                }
+                                                if modifiers.alt {
+                                                    input_events.push(InputEvent::Key {
+                                                        code: sharedesk_proto::KeyCode::AltLeft,
+                                                        pressed: false,
+                                                    });
+                                                }
+                                                if modifiers.ctrl || modifiers.command {
+                                                    input_events.push(InputEvent::Key {
+                                                        code: sharedesk_proto::KeyCode::ControlLeft,
+                                                        pressed: false,
+                                                    });
+                                                }
+                                            }
                                         }
                                     }
                                     _ => {}
@@ -634,9 +707,8 @@ impl ShareDeskApp {
                         }
                         if ui.button("Regenerar").clicked() {
                             self.temp_password = generate_temporary_password();
-                            self.engine.send(UiCommand::UpdatePasswords {
+                            self.engine.send(UiCommand::UpdateTempPassword {
                                 temp_password: self.temp_password.clone(),
-                                unattended_hash: None,
                             });
                         }
                     });
@@ -646,7 +718,7 @@ impl ShareDeskApp {
                         RichText::new(if self.has_unattended_password {
                             "Acceso desatendido: ACTIVO (contraseña fija configurada)"
                         } else {
-                            "Configurar contraseña fija (acceso desatendido)"
+                            "Configurar contraseña fija (acceso desatendido 24/7)"
                         })
                         .weak(),
                     );
@@ -660,41 +732,75 @@ impl ShareDeskApp {
                             let h = hash_access_secret(self.unattended_password_input.trim());
                             self.has_unattended_password = true;
                             self.unattended_password_input.clear();
-                            self.engine.send(UiCommand::UpdatePasswords {
-                                temp_password: self.temp_password.clone(),
+                            self.engine.send(UiCommand::UpdateUnattendedPassword {
                                 unattended_hash: Some(h),
                             });
                             self.status_banner = Some((
-                                "Contraseña fija de acceso desatendido guardada".into(),
+                                "Contraseña fija de acceso desatendido guardada (disponible incluso con pantalla bloqueada)".into(),
                                 false,
                             ));
                         }
                     });
 
                     #[cfg(target_os = "linux")]
-                    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                    {
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button("🖥 Re-seleccionar pantallas (Wayland)")
+                        ui.horizontal_wrapped(|ui| {
+                            if sharedesk_capture::linux_kms::is_linux_kms_ready() {
+                                ui.label(
+                                    RichText::new("🟢 Pantalla de bloqueo REAL (Linux KMS): ACTIVA")
+                                        .small()
+                                        .color(Color32::from_rgb(80, 235, 140)),
+                                );
+                            } else if ui
+                                .button("🔓 Habilitar Pantalla de Bloqueo Real (Linux KMS)")
                                 .on_hover_text(
-                                    "Borra el permiso guardado para que en la próxima conexión puedas marcar 1 o varios monitores en el selector de KDE/GNOME.",
+                                    "Configura /usr/local/lib/sharedesk/ffmpeg-kms (cap_sys_admin) para ver y desbloquear la pantalla de bloqueo nativa de KDE/GNOME directamente.",
                                 )
                                 .clicked()
                             {
-                                let token_path = directories::ProjectDirs::from(
-                                    "io",
-                                    "sharedesk",
-                                    "ShareDesk",
+                                self.engine.send(UiCommand::EnableLinuxKmsLockScreen);
+                            }
+
+                            if std::env::var_os("WAYLAND_DISPLAY").is_some()
+                                && ui
+                                    .button("🖥 Re-seleccionar pantallas (Wayland)")
+                                    .on_hover_text(
+                                        "Abre el selector de KDE/GNOME para autorizar tus monitores en sesión desbloqueada.",
+                                    )
+                                    .clicked()
+                            {
+                                self.engine.send(UiCommand::ResetWaylandPortal);
+                            }
+                        });
+                    }
+
+                    #[cfg(target_os = "windows")]
+                    {
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if self.windows_service_active {
+                                ui.label(
+                                    RichText::new("🟢 Servicio Windows 24/7 ACTIVO (acceso en pantalla de bloqueo)")
+                                        .small()
+                                        .color(Color32::from_rgb(80, 235, 140)),
+                                );
+                                if ui.small_button("Reinstalar/Sincronizar").clicked() {
+                                    self.engine.send(UiCommand::InstallWindowsService);
+                                }
+                                if ui.small_button("Desinstalar Servicio").clicked() {
+                                    self.engine.send(UiCommand::UninstallWindowsService);
+                                    self.windows_service_active = false;
+                                }
+                            } else if ui
+                                .button("🔓 Habilitar acceso en Pantalla de Bloqueo (Servicio Windows)")
+                                .on_hover_text(
+                                    "Instala ShareDesk como servicio LocalSystem para ver y desbloquear la pantalla de bloqueo de Windows 10/11 remotamente desde el móvil.",
                                 )
-                                .map(|d| d.config_dir().join("wayland_restore_token"))
-                                .unwrap_or_else(|| PathBuf::from(".sharedesk/wayland_restore_token"));
-                                let _ = std::fs::remove_file(&token_path);
-                                self.status_banner = Some((
-                                    "Permiso Wayland reiniciado: en la próxima conexión podrás elegir 1 o ambos monitores y quedará guardado."
-                                        .into(),
-                                    false,
-                                ));
+                                .clicked()
+                            {
+                                self.engine.send(UiCommand::InstallWindowsService);
+                                self.windows_service_active = true;
                             }
                         });
                     }

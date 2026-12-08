@@ -83,6 +83,8 @@ pub enum KeyCode {
     Digit5, Digit6, Digit7, Digit8, Digit9,
     Enter, Escape, Backspace, Tab, Space,
     Minus, Equal, BracketLeft, BracketRight, Backslash,
+    /// ISO 105th key (`<` / `>` on Spanish `es-ES` & `latam` keyboards; Linux `KEY_102ND` = 86, Win32 `VK_OEM_102` = 0xE2).
+    IntlBackslash,
     Semicolon, Quote, Grave, Comma, Period, Slash,
     CapsLock,
     F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
@@ -103,6 +105,8 @@ pub enum InputEvent {
     MouseButton { button: MouseButton, pressed: bool },
     MouseWheel { dx: i32, dy: i32 },
     Key { code: KeyCode, pressed: bool },
+    /// Layout-aware UTF-8 text input (e.g. Spanish `es-ES` characters `ñ`, `á`, `@`, `-`, `_`, `?`, `¿`, `¡`).
+    Text(String),
     /// Safety release when client window loses focus.
     ReleaseAllKeys,
 }
@@ -132,6 +136,10 @@ pub struct HostTelemetry {
     pub zero_copy_gpu: bool,
     #[serde(default)]
     pub active_display: usize,
+    #[serde(default)]
+    pub host_locked: bool,
+    #[serde(default)]
+    pub can_remote_unlock: bool,
 }
 
 /// Binary packet envelope multiplexed on the WebRTC control DataChannel (`sharedesk-control`).

@@ -1,13 +1,17 @@
-# ShareDesk
+# ShareDesk v0.2.0
 
-Sistema de escritorio remoto **multiplataforma (Linux y Windows)** escrito **100% en Rust**, combinando:
+Sistema de escritorio remoto **multiplataforma (Linux, Windows y App Móvil Android/iOS)** escrito **100% en Rust** (Host/Viewer/Server) + **React Native / Expo (`sharedeskapp` v1.1.0)**, combinando:
 - **Baja latencia estilo Parsec / Sunshine + Moonlight:**
   - Captura nativa **DXGI Desktop Duplication** multi-monitor (Windows), **Wayland `xdg-desktop-portal` + PipeWire** multi-monitor (GNOME, KDE Plasma, Hyprland, Sway) y **X11 XRandR** multi-monitor (Xorg).
   - **Pipeline GPU Zero-Copy en Linux Wayland (`pipewiresrc → vapostproc → vah264enc / nvh264enc`)**: codifica directamente en silicio GPU (AMD VCN / Intel QSV / NVIDIA NVENC) sin copiar frames crudos a CPU, más decodificación acelerada (`-hwaccel auto`) y fallback automático a `h264_vaapi` / `h264_nvenc` / `h264_amf` / `h264_qsv` / `h264_mf` / `libx264`.
   - **Audio en tiempo real (Opus 48 kHz estéreo, frames de 20 ms)** con captura loopback del escritorio (PipeWire/PulseAudio en Linux, WASAPI en Windows) sobre pista WebRTC dedicada.
   - Transporte **WebRTC P2P (RTP/SRTP + DataChannels separados)** con ICE/STUN/TURN, renderizado acelerado en GPU con **`wgpu` + `egui`**, **selector de monitor en vivo**, **transferencia de archivos bidireccional con verificación SHA-256 y drag-and-drop**, **portapapeles bidireccional** y **modo mouse relativo (FPS/Gaming)**.
-- **Cuentas e IDs únicos de 9 dígitos estilo RustDesk / TeamViewer:**
-  - Identidad criptográfica **Ed25519** por dispositivo (anti-suplantación), IDs legibles (`482 910 374`), contraseña temporal regenerable, acceso desatendido con contraseña fija, libreta de equipos vinculados a tu cuenta y presencia online/offline en tiempo real.
+- **Cuentas e IDs únicos de 9 dígitos estilo RustDesk / TeamViewer (Siempre en Línea 24/7):**
+  - Identidad criptográfica **Ed25519** por dispositivo (anti-suplantación), IDs legibles (`482 910 374`), contraseña temporal regenerable, acceso desatendido con contraseña fija, libreta de equipos vinculados a tu cuenta y presencia online/offline en tiempo real con **auto-reconexión automática**.
+  - **Visión e interacción directa con la Pantalla de Bloqueo REAL del SO (Linux Wayland & Windows 10/11):**
+    - **Linux (KDE Plasma / GNOME Wayland y X11):** captura directa de scanout DRM/KMS (`LinuxKmsCapturer` sobre `/dev/dri/card*` con cursor superpuesto + inyección `/dev/uinput`) para ver e interactuar con la **pantalla de bloqueo real de KDE/GNOME** (y SDDM/GDM) sin pantallas intermedias de ShareDesk, volviendo a 60 FPS GPU Zero-Copy al desbloquear.
+    - **Windows 10 / 11:** prevención de suspensión de red (`ES_SYSTEM_REQUIRED` + exención EcoQoS), re-vinculación automática de `IDXGIFactory1` / GDI `CAPTUREBLT` sobre `Winlogon` y **Modo Servicio Windows (`--install-service` / `ShareDeskHost` `LocalSystem`)** con sincronización automática de contraseña temporal y fija para ver y usar directamente la pantalla de desbloqueo nativa de Windows.
+    - **4G / 5G / NAT Simétrico:** oferta SDP híbrida (Vanilla + Trickle ICE con `sdpMid` normalizado), soporte automático **TURN UDP + TCP (`?transport=tcp`)** y fallback automático a modo `relay` en `sharedeskapp`.
 
 ---
 
@@ -36,19 +40,21 @@ sharedesk/
 - **Rust** (`cargo`) y **FFmpeg** en el `PATH`.
 - **Captura Wayland (GNOME/KDE/Hyprland/Sway):** `gst-launch-1.0` con plugin `pipewiresrc` (`gst-plugin-pipewire`) y `xdg-desktop-portal`. La primera vez el escritorio pedirá permiso y guardará un *restore token* para reconexiones automáticas.
 - **Audio del escritorio:** PipeWire (`pipewire-pulse`) o PulseAudio (`parec` / `paplay`).
-- **Control remoto universal (Wayland + X11):** habilita `/dev/uinput` para tu usuario:
+- **Control remoto universal y visión de pantalla de bloqueo real en Linux (Wayland + X11):**
   ```bash
-  sudo cp packaging/linux/99-sharedesk-uinput.rules /etc/udev/rules.d/
-  sudo udevadm control --reload-rules && sudo udevadm trigger
-  sudo usermod -aG input $USER
+  sudo ./scripts/enable-linux-lockscreen.sh
   ```
+  *(O haz clic en **"🔓 Habilitar Pantalla de Bloqueo Real (Linux KMS)"** directamente dentro de la ventana de ShareDesk).*
 
 ### Windows
-- **Rust MSVC** (`x86_64-pc-windows-msvc`) y **FFmpeg** en el `PATH`.
-- Captura **DXGI Desktop Duplication**, audio loopback **WASAPI** e inyección **Win32 SendInput** se compilan nativamente con:
+- **Rust MSVC / MinGW** y **FFmpeg** en el `PATH` (o `ffmpeg.exe` junto a `sharedesk.exe`).
+- Captura **DXGI Desktop Duplication** (con fallback GDI y auto-recuperación al bloquear/desbloquear), audio loopback **WASAPI** e inyección **Win32 SendInput** se compilan nativamente con:
   ```powershell
   cargo build --release --bins
   ```
+- **Acceso y desbloqueo remoto en pantalla de bloqueo de Windows (`Winlogon`):**
+  1. Abre `sharedesk.exe`, configura tu **contraseña fija** de acceso desatendido y haz clic en **"🔓 Habilitar acceso en Pantalla de Bloqueo (Servicio Windows)"** (o ejecuta `sharedesk.exe --install-service` / `scripts\install-windows-service.ps1` como Administrador).
+  2. El servicio `ShareDeskHost` (`LocalSystem`) mantendrá tu ID de 9 dígitos en línea 24/7 incluso con la pantalla bloqueada o recién reiniciado Windows.
 - También incluye [build.yml](.github/workflows/build.yml) para generar automáticamente `sharedesk.exe` y `sharedesk-server.exe` en GitHub Actions.
 
 ---

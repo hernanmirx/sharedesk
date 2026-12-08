@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
@@ -39,15 +40,27 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerToClient>();
 
     let writer_task = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            match serde_json::to_string(&msg) {
-                Ok(text) => {
-                    if ws_tx.send(Message::Text(text)).await.is_err() {
-                        break;
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+        ping_interval.tick().await;
+        loop {
+            tokio::select! {
+                maybe_msg = out_rx.recv() => {
+                    let Some(msg) = maybe_msg else { break };
+                    match serde_json::to_string(&msg) {
+                        Ok(text) => {
+                            if ws_tx.send(Message::Text(text)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            warn!("failed to serialize server message: {err}");
+                        }
                     }
                 }
-                Err(err) => {
-                    warn!("failed to serialize server message: {err}");
+                _ = ping_interval.tick() => {
+                    if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
+                        break;
+                    }
                 }
             }
         }
@@ -57,7 +70,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let mut pending: Option<PendingAuth> = None;
     let mut authed_device: Option<DeviceId> = None;
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
+    loop {
+        let next_frame = tokio::time::timeout(Duration::from_secs(60), ws_rx.next()).await;
+        let frame = match next_frame {
+            Ok(Some(Ok(f))) => f,
+            Ok(Some(Err(_))) | Ok(None) => break,
+            Err(_) => {
+                warn!(?authed_device, "closing stale signaling WebSocket after 60s idle timeout");
+                break;
+            }
+        };
         let text = match frame {
             Message::Text(t) => t,
             Message::Close(_) => break,

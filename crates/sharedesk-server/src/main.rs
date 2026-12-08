@@ -26,9 +26,9 @@ struct Args {
     #[arg(long, default_value = "stun:stun.l.google.com:19302")]
     stun: Vec<String>,
 
-    /// Optional TURN relay URL (e.g. turn:relay.example.com:3478).
+    /// Optional TURN relay URLs (e.g. turn:relay.example.com:3478). Automatically advertises both UDP and TCP transports.
     #[arg(long)]
-    turn: Option<String>,
+    turn: Vec<String>,
 
     /// TURN username (if --turn is set).
     #[arg(long)]
@@ -37,6 +37,70 @@ struct Args {
     /// TURN credential/password (if --turn is set).
     #[arg(long)]
     turn_pass: Option<String>,
+}
+
+fn build_ice_server_list(
+    stun_args: Vec<String>,
+    turn_args: Vec<String>,
+    turn_user: Option<String>,
+    turn_pass: Option<String>,
+) -> Vec<IceServerConfig> {
+    let mut stun_urls = Vec::new();
+    for s in stun_args {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !stun_urls.iter().any(|u| u == trimmed) {
+            stun_urls.push(trimmed.to_string());
+        }
+    }
+    for fallback in [
+        "stun:stun.l.google.com:19302",
+        "stun:stun.cloudflare.com:3478",
+    ] {
+        if !stun_urls.iter().any(|u| u == fallback) {
+            stun_urls.push(fallback.to_string());
+        }
+    }
+
+    let mut ice_servers = vec![IceServerConfig {
+        urls: stun_urls,
+        username: None,
+        credential: None,
+    }];
+
+    if !turn_args.is_empty() {
+        let mut turn_urls = Vec::new();
+        for raw in turn_args {
+            let u = raw.trim();
+            if u.is_empty() {
+                continue;
+            }
+            if u.contains('?') || u.starts_with("turns:") {
+                if !turn_urls.iter().any(|x| x == u) {
+                    turn_urls.push(u.to_string());
+                }
+            } else {
+                // Advertise both UDP and TCP TURN transports so 4G/5G mobile networks
+                // that throttle or block raw UDP on port 3478 seamlessly fall back to TCP TURN.
+                let udp_url = format!("{u}?transport=udp");
+                let tcp_url = format!("{u}?transport=tcp");
+                if !turn_urls.iter().any(|x| x == &udp_url) {
+                    turn_urls.push(udp_url);
+                }
+                if !turn_urls.iter().any(|x| x == &tcp_url) {
+                    turn_urls.push(tcp_url);
+                }
+            }
+        }
+        if !turn_urls.is_empty() {
+            ice_servers.push(IceServerConfig {
+                urls: turn_urls,
+                username: turn_user,
+                credential: turn_pass,
+            });
+        }
+    }
+
+    ice_servers
 }
 
 #[tokio::main]
@@ -49,20 +113,7 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     let db = Database::open(&args.db)?;
-
-    let mut ice_servers = vec![IceServerConfig {
-        urls: args.stun,
-        username: None,
-        credential: None,
-    }];
-
-    if let Some(turn_url) = args.turn {
-        ice_servers.push(IceServerConfig {
-            urls: vec![turn_url],
-            username: args.turn_user,
-            credential: args.turn_pass,
-        });
-    }
+    let ice_servers = build_ice_server_list(args.stun, args.turn, args.turn_user, args.turn_pass);
 
     let state = Arc::new(AppState::new(db, ice_servers));
     let app = sharedesk_server::build_router(state);

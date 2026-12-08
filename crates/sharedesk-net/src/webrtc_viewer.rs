@@ -108,7 +108,7 @@ impl ViewerSession {
         registry = register_default_interceptors(registry, &mut media_engine)?;
 
         let mut setting_engine = SettingEngine::default();
-        setting_engine.set_include_loopback_candidate(true);
+        setting_engine.set_include_loopback_candidate(ice_servers.is_empty());
 
         let api = APIBuilder::new()
             .with_media_engine(media_engine)
@@ -137,7 +137,7 @@ impl ViewerSession {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mute_audio = Arc::new(AtomicBool::new(silent_audio));
 
-        // Forward ICE candidates to host
+        // Forward ICE candidates to host (always include non-empty sdp_mid/sdp_mline_index)
         {
             let sig = signaling.clone();
             pc.on_ice_candidate(Box::new(move |cand| {
@@ -145,11 +145,19 @@ impl ViewerSession {
                 Box::pin(async move {
                     if let Some(c) = cand {
                         if let Ok(init) = c.to_json() {
+                            if init.candidate.trim().is_empty() {
+                                return;
+                            }
+                            let sdp_mid = init
+                                .sdp_mid
+                                .filter(|m| !m.is_empty())
+                                .or_else(|| Some("0".to_string()));
+                            let sdp_mline_index = Some(init.sdp_mline_index.unwrap_or(0));
                             let _ = sig.send(ClientToServer::IceCandidate {
                                 session_id,
                                 candidate: init.candidate,
-                                sdp_mid: init.sdp_mid,
-                                sdp_mline_index: init.sdp_mline_index,
+                                sdp_mid,
+                                sdp_mline_index,
                             });
                         }
                     }

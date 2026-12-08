@@ -151,12 +151,22 @@ export const ViewerScreen: React.FC = () => {
     showToast(`Cambiando a Monitor ${index + 1}`);
   };
 
+  const handleTriggerRemoteUnlock = () => {
+    viewerRef.current?.sendWakeLockScreen();
+    setKeyboardVisible(true);
+    void Haptics.selectionAsync();
+    showToast('Escribí la contraseña/PIN del equipo y presioná Enter');
+  };
+
+  const showNegotiationOverlay = activeSession.phase !== 'connected';
+  const hostIsLocked = Boolean(tele?.host_locked);
+
   return (
     <View style={styles.root}>
       <StatusBar hidden />
 
-      {/* Remote WebRTC H.264 Video View */}
-      {streamUrl ? (
+      {/* Remote WebRTC H.264 Video View (mounted immediately so hardware MediaCodec primes right away) */}
+      {streamUrl && (
         <RTCView
           key={streamUrl}
           streamURL={streamUrl}
@@ -171,17 +181,22 @@ export const ViewerScreen: React.FC = () => {
             }
           }}
         />
-      ) : (
+      )}
+
+      {showNegotiationOverlay && (
         <View style={styles.loadingOverlay}>
           <ActivityIndicator size="large" color={COLORS.primary} />
           <Text style={styles.loadingTitle}>
             {activeSession.phase === 'requesting'
               ? `Solicitando acceso a ${activeSession.targetLabel}...`
-              : 'Negociando WebRTC (H.264 + Opus)...'}
+              : activeSession.phase === 'retrying_relay'
+                ? 'Conectando vía servidor TURN Relay (4G / Red Externa)...'
+                : 'Estableciendo transporte WebRTC (ICE / H.264)...'}
           </Text>
           <Text style={styles.loadingSub}>
             ID {formatDeviceId(activeSession.targetId)} · ICE: {stats.iceState} · Peer:{' '}
             {stats.connectionState}
+            {stats.transportMode === 'relay' ? ' · TURN Relay' : ''}
           </Text>
           <Pressable
             onPress={() => disconnectRemote('cancelled by user')}
@@ -193,7 +208,7 @@ export const ViewerScreen: React.FC = () => {
       )}
 
       {/* Interactive Touch / Trackpad Input Layer */}
-      {streamUrl && (
+      {streamUrl && !showNegotiationOverlay && (
         <ViewerTouchSurface
           mode={inputMode}
           videoWidth={videoWidth}
@@ -279,6 +294,20 @@ export const ViewerScreen: React.FC = () => {
               <Text style={styles.toolLabel}>
                 {inputMode === 'touch' ? 'Toque' : 'Pad'}
               </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={handleTriggerRemoteUnlock}
+              style={[
+                styles.toolBtn,
+                hostIsLocked && styles.toolBtnActive,
+              ]}
+            >
+              <Ionicons
+                name="lock-open-outline"
+                size={18}
+                color={hostIsLocked ? COLORS.warning : COLORS.text}
+              />
             </Pressable>
 
             <Pressable
@@ -378,9 +407,7 @@ export const ViewerScreen: React.FC = () => {
         onKey={(code, pressed) => viewerRef.current?.sendKey(code, pressed)}
         onKeyTap={(code) => viewerRef.current?.sendKeyTap(code)}
         onKeyCombo={(codes) => viewerRef.current?.sendKeyCombo(codes)}
-        onSendClipboardText={(text) =>
-          viewerRef.current?.sendClipboardText(text)
-        }
+        onSendText={(text) => viewerRef.current?.sendText(text)}
       />
 
       {/* Multi-Monitor Selector Modal */}
@@ -651,6 +678,25 @@ const styles = StyleSheet.create({
     borderRadius: 999,
   },
   toastText: { color: COLORS.text, fontSize: 12, fontWeight: '600' },
+  unlockFloatingBtn: {
+    position: 'absolute',
+    bottom: 20,
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: COLORS.primary,
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: COLORS.white,
+  },
+  unlockFloatingText: {
+    color: COLORS.bg,
+    fontSize: 13,
+    fontWeight: '800',
+  },
   modalBackdrop: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.68)',

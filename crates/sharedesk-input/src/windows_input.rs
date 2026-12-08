@@ -1,21 +1,100 @@
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
 };
 
 use sharedesk_proto::{InputEvent, KeyCode, MouseButton};
 
 use crate::{InputError, InputInjector};
 
-/// Native Windows low-latency mouse & keyboard injector using Win32 `SendInput`.
-pub struct Win32InputInjector;
+const GENERIC_ALL: u32 = 0x1000_0000;
+const DESKTOP_WRITEOBJECTS: u32 = 0x0080;
+const DESKTOP_JOURNALPLAYBACK: u32 = 0x0020;
+
+#[link(name = "user32")]
+extern "system" {
+    fn OpenInputDesktop(dwFlags: u32, fInherit: i32, dwDesiredAccess: u32) -> *mut c_void;
+    fn OpenDesktopW(
+        lpszDesktop: *const u16,
+        dwFlags: u32,
+        fInherit: i32,
+        dwDesiredAccess: u32,
+    ) -> *mut c_void;
+    fn SetThreadDesktop(hDesktop: *mut c_void) -> i32;
+    fn CloseDesktop(hDesktop: *mut c_void) -> i32;
+}
+
+fn sync_thread_to_active_desktop() {
+    unsafe {
+        let hdesk = OpenInputDesktop(0, 0, GENERIC_ALL);
+        if !hdesk.is_null() {
+            let _ = SetThreadDesktop(hdesk);
+            let _ = CloseDesktop(hdesk);
+        }
+    }
+}
+
+fn probe_winlogon_write_access() -> bool {
+    // "Winlogon\0" in UTF-16
+    let name: [u16; 9] = [
+        b'W' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        b'l' as u16,
+        b'o' as u16,
+        b'g' as u16,
+        b'o' as u16,
+        b'n' as u16,
+        0,
+    ];
+    unsafe {
+        let hdesk = OpenDesktopW(
+            name.as_ptr(),
+            0,
+            0,
+            DESKTOP_WRITEOBJECTS | DESKTOP_JOURNALPLAYBACK,
+        );
+        if hdesk.is_null() {
+            false
+        } else {
+            let _ = CloseDesktop(hdesk);
+            true
+        }
+    }
+}
+
+/// Native Windows low-latency mouse & keyboard injector using Win32 `SendInput`,
+/// automatically binding to `Winlogon` when running in Windows Service (`LocalSystem`) mode.
+pub struct Win32InputInjector {
+    can_unlock_winlogon: bool,
+    last_desktop_sync: Option<Instant>,
+    pressed_vks: Vec<u16>,
+}
 
 impl Win32InputInjector {
     pub fn new() -> Self {
-        Self
+        Self {
+            can_unlock_winlogon: probe_winlogon_write_access(),
+            last_desktop_sync: None,
+            pressed_vks: Vec::new(),
+        }
+    }
+
+    fn maybe_sync_desktop(&mut self) {
+        let should_sync = self
+            .last_desktop_sync
+            .map(|t| t.elapsed() >= Duration::from_millis(350))
+            .unwrap_or(true);
+        if should_sync {
+            self.last_desktop_sync = Some(Instant::now());
+            sync_thread_to_active_desktop();
+        }
     }
 }
 
@@ -24,12 +103,18 @@ impl InputInjector for Win32InputInjector {
         "windows-sendinput"
     }
 
+    fn can_unlock_lock_screen(&self) -> bool {
+        self.can_unlock_winlogon
+    }
+
     fn inject(
         &mut self,
         event: &InputEvent,
         _screen_w: u32,
         _screen_h: u32,
     ) -> Result<(), InputError> {
+        self.maybe_sync_desktop();
+
         let input = match *event {
             InputEvent::MouseMoveAbs { x, y } => INPUT {
                 r#type: INPUT_MOUSE,
@@ -106,6 +191,13 @@ impl InputInjector for Win32InputInjector {
             }
             InputEvent::Key { code, pressed } => {
                 let vk = keycode_to_vk(code);
+                if pressed {
+                    if !self.pressed_vks.contains(&vk) {
+                        self.pressed_vks.push(vk);
+                    }
+                } else {
+                    self.pressed_vks.retain(|&k| k != vk);
+                }
                 INPUT {
                     r#type: INPUT_KEYBOARD,
                     Anonymous: INPUT_0 {
@@ -123,11 +215,122 @@ impl InputInjector for Win32InputInjector {
                     },
                 }
             }
-            InputEvent::ReleaseAllKeys => return Ok(()),
+            InputEvent::Text(ref text) => {
+                for ch in text.chars() {
+                    match ch {
+                        '\n' | '\r' => {
+                            let _ = self.inject(
+                                &InputEvent::Key {
+                                    code: KeyCode::Enter,
+                                    pressed: true,
+                                },
+                                0,
+                                0,
+                            );
+                            let _ = self.inject(
+                                &InputEvent::Key {
+                                    code: KeyCode::Enter,
+                                    pressed: false,
+                                },
+                                0,
+                                0,
+                            );
+                        }
+                        '\t' => {
+                            let _ = self.inject(
+                                &InputEvent::Key {
+                                    code: KeyCode::Tab,
+                                    pressed: true,
+                                },
+                                0,
+                                0,
+                            );
+                            let _ = self.inject(
+                                &InputEvent::Key {
+                                    code: KeyCode::Tab,
+                                    pressed: false,
+                                },
+                                0,
+                                0,
+                            );
+                        }
+                        _ => {
+                            // Inject exact UTF-16 character via KEYEVENTF_UNICODE (layout-independent!)
+                            let mut utf16 = [0u16; 2];
+                            for &unit in ch.encode_utf16(&mut utf16).iter() {
+                                let down = INPUT {
+                                    r#type: INPUT_KEYBOARD,
+                                    Anonymous: INPUT_0 {
+                                        ki: KEYBDINPUT {
+                                            wVk: VIRTUAL_KEY(0),
+                                            wScan: unit,
+                                            dwFlags: KEYEVENTF_UNICODE,
+                                            time: 0,
+                                            dwExtraInfo: 0,
+                                        },
+                                    },
+                                };
+                                let up = INPUT {
+                                    r#type: INPUT_KEYBOARD,
+                                    Anonymous: INPUT_0 {
+                                        ki: KEYBDINPUT {
+                                            wVk: VIRTUAL_KEY(0),
+                                            wScan: unit,
+                                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                            time: 0,
+                                            dwExtraInfo: 0,
+                                        },
+                                    },
+                                };
+                                unsafe {
+                                    let sent = SendInput(
+                                        &[down, up],
+                                        std::mem::size_of::<INPUT>() as i32,
+                                    );
+                                    if sent == 0 {
+                                        sync_thread_to_active_desktop();
+                                        let _ = SendInput(
+                                            &[down, up],
+                                            std::mem::size_of::<INPUT>() as i32,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            InputEvent::ReleaseAllKeys => {
+                let vks = std::mem::take(&mut self.pressed_vks);
+                for vk in vks {
+                    let up = INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(vk),
+                                wScan: 0,
+                                dwFlags: KEYEVENTF_KEYUP,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    };
+                    unsafe {
+                        let _ = SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
+                    }
+                }
+                return Ok(());
+            }
         };
 
         unsafe {
-            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+            let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+            if sent == 0 {
+                // Retry once after forcing a desktop sync (e.g. desktop just switched to/from Winlogon)
+                sync_thread_to_active_desktop();
+                let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+            }
         }
         Ok(())
     }
@@ -151,6 +354,7 @@ fn keycode_to_vk(code: KeyCode) -> u16 {
         KeyCode::Minus => 0xBD, KeyCode::Equal => 0xBB, KeyCode::BracketLeft => 0xDB,
         KeyCode::BracketRight => 0xDD, KeyCode::Backslash => 0xDC,
         KeyCode::Semicolon => 0xBA, KeyCode::Quote => 0xDE, KeyCode::Grave => 0xC0,
+        KeyCode::IntlBackslash => 0xE2,
         KeyCode::Comma => 0xBC, KeyCode::Period => 0xBE, KeyCode::Slash => 0xBF,
         KeyCode::CapsLock => 0x14,
         KeyCode::F1 => 0x70, KeyCode::F2 => 0x71, KeyCode::F3 => 0x72, KeyCode::F4 => 0x73,
@@ -167,4 +371,3 @@ fn keycode_to_vk(code: KeyCode) -> u16 {
         KeyCode::SuperLeft => 0x5B, KeyCode::SuperRight => 0x5C,
     }
 }
-

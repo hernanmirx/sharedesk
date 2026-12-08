@@ -5,6 +5,14 @@ import {
   RTCSessionDescription,
 } from 'react-native-webrtc';
 import {
+  IceTransportMode,
+  NormalizedIceCandidate,
+  RtcIceServerInit,
+  hasTurnRelayServer,
+  normalizeIceCandidateFields,
+  toRtcIceServers,
+} from '../protocol/ice';
+import {
   DataChannelMessage,
   DisplayInfo,
   HostTelemetry,
@@ -15,9 +23,18 @@ import {
 } from '../protocol/types';
 import { SignalingClient } from './signaling';
 
+export {
+  IceTransportMode,
+  RtcIceServerInit,
+  hasTurnRelayServer,
+  normalizeIceCandidateFields,
+  toRtcIceServers,
+};
+
 export interface ViewerHudStats {
   connectionState: string;
   iceState: string;
+  transportMode: IceTransportMode;
   dataChannelOpen: boolean;
   rttMs: number;
   decodeFps: number;
@@ -32,20 +49,10 @@ export interface ViewerCallbacks {
   onStatsUpdate: (stats: ViewerHudStats) => void;
   onDisplaysUpdate: (displays: DisplayInfo[], activeDisplay: number) => void;
   onRemoteClipboard: (text: string) => void;
-  onClosed: (reason: string) => void;
+  onClosed: (reason: string, meta?: { iceFailed: boolean; everConnected: boolean }) => void;
 }
 
-interface QueuedIceCandidate {
-  candidate: string;
-  sdpMid: string | null;
-  sdpMLineIndex: number | null;
-}
-
-interface RtcIceServerInit {
-  urls: string | string[];
-  username?: string;
-  credential?: string;
-}
+type QueuedIceCandidate = NormalizedIceCandidate;
 
 // Generic minimal DataChannel shape compatible with react-native-webrtc v124
 interface ControlDataChannelLike {
@@ -56,22 +63,6 @@ interface ControlDataChannelLike {
   addEventListener: (event: string, cb: (ev: any) => void) => void;
 }
 
-const DEFAULT_STUN: RtcIceServerInit[] = [
-  { urls: ['stun:stun.l.google.com:19302'] },
-];
-
-function toRtcIceServers(servers: IceServerConfig[]): RtcIceServerInit[] {
-  const mapped: RtcIceServerInit[] = [];
-  for (const s of servers) {
-    if (!s.urls || s.urls.length === 0) continue;
-    const entry: RtcIceServerInit = { urls: s.urls };
-    if (s.username) entry.username = s.username;
-    if (s.credential) entry.credential = s.credential;
-    mapped.push(entry);
-  }
-  return mapped.length > 0 ? mapped : DEFAULT_STUN;
-}
-
 function nowMicros(): number {
   return Math.round(Date.now() * 1000);
 }
@@ -80,11 +71,13 @@ function nowMicros(): number {
  * WebRTC Viewer session implementing ShareDesk MOBILE_PROTOCOL.md:
  * - Receives H.264 hardware-decoded video + Opus 48 kHz audio tracks
  * - Negotiates `sharedesk-control` DataChannel in JSON text mode
+ * - Supports both `all` (P2P + TURN) and `relay` (pure TURN 4G fallback) modes
  * - Computes live RTT via Ping/Pong + inbound RTP stats
- * - Injects mouse, scroll, keyboard, display switch, and clipboard messages
+ * - Injects mouse, scroll, keyboard, display switch, unlock, and clipboard messages
  */
 export class WebRtcViewerSession {
   readonly sessionId: string;
+  readonly transportMode: IceTransportMode;
   private readonly signaling: SignalingClient;
   private readonly callbacks: ViewerCallbacks;
   private readonly pc: RTCPeerConnection;
@@ -96,26 +89,18 @@ export class WebRtcViewerSession {
   private pendingIce: QueuedIceCandidate[] = [];
   private closed = false;
   private audioMuted = false;
+  private everConnected = false;
 
   private pingSeq = 1;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private lastVideoBytes = 0;
   private lastStatsTs = 0;
 
   private displays: DisplayInfo[] = [];
   private activeDisplay = 0;
-  private stats: ViewerHudStats = {
-    connectionState: 'connecting',
-    iceState: 'new',
-    dataChannelOpen: false,
-    rttMs: 0,
-    decodeFps: 0,
-    rxKbps: 0,
-    videoPacketsReceived: 0,
-    framesDecoded: 0,
-    hostTelemetry: null,
-  };
+  private stats: ViewerHudStats;
 
   constructor(params: {
     sessionId: string;
@@ -123,15 +108,34 @@ export class WebRtcViewerSession {
     signaling: SignalingClient;
     callbacks: ViewerCallbacks;
     initialMuted?: boolean;
+    iceTransportPolicy?: IceTransportMode;
   }) {
     this.sessionId = params.sessionId;
     this.signaling = params.signaling;
     this.callbacks = params.callbacks;
     this.audioMuted = params.initialMuted ?? false;
+    this.transportMode = params.iceTransportPolicy ?? 'all';
+
+    this.stats = {
+      connectionState: 'connecting',
+      iceState: 'new',
+      transportMode: this.transportMode,
+      dataChannelOpen: false,
+      rttMs: 0,
+      decodeFps: 0,
+      rxKbps: 0,
+      videoPacketsReceived: 0,
+      framesDecoded: 0,
+      hostTelemetry: null,
+    };
 
     const rtcIceServers = toRtcIceServers(params.iceServers);
     this.pc = new RTCPeerConnection({
       iceServers: rtcIceServers,
+      iceTransportPolicy: this.transportMode,
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+      iceCandidatePoolSize: 2,
     } as any);
 
     this.attachPeerListeners();
@@ -144,20 +148,33 @@ export class WebRtcViewerSession {
     pcAny.addEventListener('icecandidate', (event: any) => {
       if (this.closed || !event?.candidate) return;
       const c = event.candidate;
-      if (!c.candidate) return;
+      const normalized = normalizeIceCandidateFields(
+        c.candidate,
+        c.sdpMid,
+        c.sdpMLineIndex,
+      );
+      if (!normalized) return;
       this.signaling.sendIceCandidate(
         this.sessionId,
-        c.candidate,
-        c.sdpMid ?? null,
-        typeof c.sdpMLineIndex === 'number' ? c.sdpMLineIndex : null,
+        normalized.candidate,
+        normalized.sdpMid,
+        normalized.sdpMLineIndex,
       );
     });
 
     pcAny.addEventListener('iceconnectionstatechange', () => {
       if (this.closed) return;
+      const ice = String((this.pc as any).iceConnectionState ?? 'unknown');
+      if (ice === 'connected' || ice === 'completed') {
+        this.everConnected = true;
+        this.clearDisconnectGrace();
+      } else if (ice === 'failed') {
+        this.close(`Conexión WebRTC failed (ICE: ${ice})`, true);
+        return;
+      }
       this.stats = {
         ...this.stats,
-        iceState: String((this.pc as any).iceConnectionState ?? 'unknown'),
+        iceState: ice,
       };
       this.emitStats();
     });
@@ -166,7 +183,21 @@ export class WebRtcViewerSession {
       if (this.closed) return;
       const state = String((this.pc as any).connectionState ?? 'unknown');
       const ice = String((this.pc as any).iceConnectionState ?? 'unknown');
-      console.log(`[ShareDesk] PeerConnection state=${state} ice=${ice}`);
+      console.log(
+        `[ShareDesk] PeerConnection state=${state} ice=${ice} mode=${this.transportMode}`,
+      );
+
+      if (state === 'connected') {
+        this.everConnected = true;
+        this.clearDisconnectGrace();
+        // Request an immediate IDR keyframe once media transport is confirmed open
+        setTimeout(() => {
+          if (!this.closed) this.sendRequestKeyframe();
+        }, 120);
+      } else if (state === 'disconnected') {
+        this.scheduleDisconnectGrace();
+      }
+
       this.stats = {
         ...this.stats,
         connectionState: state,
@@ -175,7 +206,10 @@ export class WebRtcViewerSession {
       this.emitStats();
 
       if (state === 'failed' || state === 'closed') {
-        this.close(`Conexión WebRTC ${state} (ICE: ${ice})`);
+        this.close(
+          `Conexión WebRTC ${state} (ICE: ${ice})`,
+          state === 'failed' || ice === 'failed',
+        );
       }
     });
 
@@ -194,8 +228,6 @@ export class WebRtcViewerSession {
 
       if (track.kind === 'video') {
         track.enabled = true;
-        // Always wrap the video track in its own fresh MediaStream so Android's
-        // WebRTCView never caches an audio-only streamURL with videoTrack=null.
         if (this.videoStream) {
           try {
             this.videoStream.release(false);
@@ -212,14 +244,31 @@ export class WebRtcViewerSession {
     pcAny.addEventListener('datachannel', (event: any) => {
       if (this.closed) return;
       const dc = event?.channel as ControlDataChannelLike | undefined;
-      if (!dc) return;
-
-      if (dc.label !== 'sharedesk-control') {
+      if (!dc || dc.label !== 'sharedesk-control') {
         return;
       }
-
       this.attachControlDataChannel(dc);
     });
+  }
+
+  private scheduleDisconnectGrace(): void {
+    if (this.disconnectGraceTimer) return;
+    this.disconnectGraceTimer = setTimeout(() => {
+      this.disconnectGraceTimer = null;
+      if (this.closed) return;
+      const state = String((this.pc as any).connectionState ?? '');
+      const ice = String((this.pc as any).iceConnectionState ?? '');
+      if (state === 'disconnected' || ice === 'disconnected') {
+        this.close('Conexión interrumpida por cambio de red', true);
+      }
+    }, 9_000);
+  }
+
+  private clearDisconnectGrace(): void {
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
   }
 
   private attachControlDataChannel(dc: ControlDataChannelLike): void {
@@ -227,6 +276,7 @@ export class WebRtcViewerSession {
 
     const handleOpen = () => {
       if (this.closed) return;
+      this.everConnected = true;
       this.stats = { ...this.stats, dataChannelOpen: true };
       this.emitStats();
 
@@ -312,19 +362,18 @@ export class WebRtcViewerSession {
     );
     this.remoteDescSet = true;
 
-    // Drain any ICE candidates received before the SDP offer finished applying
     const queued = this.pendingIce.splice(0, this.pendingIce.length);
     for (const item of queued) {
       try {
         await this.pc.addIceCandidate(
           new RTCIceCandidate({
             candidate: item.candidate,
-            sdpMid: item.sdpMid ?? undefined,
-            sdpMLineIndex: item.sdpMLineIndex ?? undefined,
+            sdpMid: item.sdpMid,
+            sdpMLineIndex: item.sdpMLineIndex,
           }) as any,
         );
-      } catch {
-        // Ignore stale candidates
+      } catch (err) {
+        console.warn('[ShareDesk] Queued addIceCandidate ignored:', err);
       }
     }
 
@@ -342,21 +391,28 @@ export class WebRtcViewerSession {
     sdpMid: string | null,
     sdpMLineIndex: number | null,
   ): Promise<void> {
-    if (this.closed || !candidate) return;
+    if (this.closed) return;
+    const normalized = normalizeIceCandidateFields(
+      candidate,
+      sdpMid,
+      sdpMLineIndex,
+    );
+    if (!normalized) return;
+
     if (!this.remoteDescSet) {
-      this.pendingIce.push({ candidate, sdpMid, sdpMLineIndex });
+      this.pendingIce.push(normalized);
       return;
     }
     try {
       await this.pc.addIceCandidate(
         new RTCIceCandidate({
-          candidate,
-          sdpMid: sdpMid ?? undefined,
-          sdpMLineIndex: sdpMLineIndex ?? undefined,
+          candidate: normalized.candidate,
+          sdpMid: normalized.sdpMid,
+          sdpMLineIndex: normalized.sdpMLineIndex,
         }) as any,
       );
-    } catch {
-      // Non-fatal ICE error
+    } catch (err) {
+      console.warn('[ShareDesk] Remote addIceCandidate ignored:', err);
     }
   }
 
@@ -438,10 +494,6 @@ export class WebRtcViewerSession {
     }, 28);
   }
 
-  /**
-   * Move pointer to normalized coordinates `(x, y)` and wait briefly so Wayland/Windows
-   * updates hover/focus before pressing and releasing the mouse button.
-   */
   sendMouseClickAt(x: number, y: number, button: MouseButton): void {
     this.sendMouseMoveAbs(x, y);
     setTimeout(() => {
@@ -470,6 +522,19 @@ export class WebRtcViewerSession {
     });
   }
 
+  /**
+   * Send layout-accurate UTF-8 text (Spanish `es-ES` `ñ`, accents, `@`, `-`, `_`, `?`, `/`, etc.)
+   * synthesized natively on the Host (`KEYEVENTF_UNICODE` on Windows, active XKB `es`/`latam`/`us` on Linux).
+   */
+  sendText(text: string): void {
+    if (!text) return;
+    this.sendControl({
+      Input: {
+        Text: text,
+      },
+    });
+  }
+
   sendKeyTap(code: KeyCode): void {
     this.sendKey(code, true);
     this.sendKey(code, false);
@@ -482,6 +547,14 @@ export class WebRtcViewerSession {
     for (let i = codes.length - 1; i >= 0; i--) {
       this.sendKey(codes[i]!, false);
     }
+  }
+
+  /**
+   * Wake up the Host lock-screen password prompt (KDE Plasma / GNOME / Windows Lock Screen)
+   * so the user can immediately type their password/PIN and press Enter.
+   */
+  sendWakeLockScreen(): void {
+    this.sendKeyTap('Space');
   }
 
   sendReleaseAllKeys(): void {
@@ -543,7 +616,10 @@ export class WebRtcViewerSession {
           : Object.values(report);
 
       for (const item of entries) {
-        if (item?.type === 'inbound-rtp' && (item.kind === 'video' || item.mediaType === 'video')) {
+        if (
+          item?.type === 'inbound-rtp' &&
+          (item.kind === 'video' || item.mediaType === 'video')
+        ) {
           const fps =
             typeof item.framesPerSecond === 'number'
               ? item.framesPerSecond
@@ -587,10 +663,11 @@ export class WebRtcViewerSession {
     this.callbacks.onStatsUpdate({ ...this.stats });
   }
 
-  close(reason: string = 'viewer disconnected'): void {
+  close(reason: string = 'viewer disconnected', iceFailed: boolean = false): void {
     if (this.closed) return;
     this.sendReleaseAllKeys();
     this.closed = true;
+    this.clearDisconnectGrace();
     this.stopTimers();
 
     try {
@@ -614,7 +691,9 @@ export class WebRtcViewerSession {
     this.videoStream = null;
     this.audioTracks = [];
     this.callbacks.onStreamReady(null);
-    this.callbacks.onClosed(reason);
+    this.callbacks.onClosed(reason, {
+      iceFailed,
+      everConnected: this.everConnected,
+    });
   }
 }
-

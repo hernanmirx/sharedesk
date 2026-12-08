@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -33,10 +34,19 @@ pub enum UiCommand {
     SetAudioMuted(bool),
     SelectDisplay(usize),
     SendFileToHost(PathBuf),
-    UpdatePasswords {
+    UpdateTempPassword {
         temp_password: String,
+    },
+    UpdateUnattendedPassword {
         unattended_hash: Option<String>,
     },
+    ResetWaylandPortal,
+    #[allow(dead_code)]
+    EnableLinuxKmsLockScreen,
+    #[allow(dead_code)]
+    InstallWindowsService,
+    #[allow(dead_code)]
+    UninstallWindowsService,
     AccountLogin {
         server_url: String,
         email: String,
@@ -65,6 +75,7 @@ pub enum EngineEvent {
         device_id: DeviceId,
         ice_count: usize,
     },
+    ServerDisconnected(String),
     ServerError(String),
     StatusNotice(String),
     HostSessionCount(usize),
@@ -83,11 +94,14 @@ pub enum EngineEvent {
 
 pub struct EngineConfig {
     pub server_url: String,
+    pub config_dir: PathBuf,
     pub config_path: PathBuf,
     pub identity: DeviceIdentity,
     pub identity_path: PathBuf,
+    pub display_host_id: DeviceId,
     pub temp_password: String,
     pub force_synthetic: bool,
+    pub host_managed_by_service: bool,
 }
 
 pub struct EngineHandle {
@@ -134,6 +148,16 @@ pub async fn run_engine_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
     evt_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
+    // Keep CPU, Tokio timers, and sockets active even while the Host screen is locked
+    let _keep_awake_guard = crate::keep_awake::start_host_keep_awake();
+
+    // On Linux Wayland, pre-open & cache the persistent ScreenCast portal session immediately
+    // at startup (while unlocked) so PipeWire monitor node IDs remain valid even after screen lock!
+    #[cfg(target_os = "linux")]
+    if !cfg.force_synthetic && !cfg.host_managed_by_service {
+        sharedesk_capture::wayland_portal::prewarm_wayland_portal();
+    }
+
     let mut temp_password = cfg.temp_password.clone();
     let mut unattended_hash = cfg.identity.unattended_password_hash.clone();
     let mut account_token: Option<String> = None;
@@ -141,8 +165,10 @@ pub async fn run_engine_loop(
     let mut sig_handle: Option<SignalingHandle> = None;
     let mut sig_events: Option<mpsc::UnboundedReceiver<ServerToClient>> = None;
     let mut ice_servers: Vec<IceServerConfig> = Vec::new();
+    let mut reconnect_attempt: u32;
 
     let mut host_sessions: HashMap<Uuid, HostSession> = HashMap::new();
+    let (host_cleanup_tx, mut host_cleanup_rx) = mpsc::unbounded_channel::<Uuid>();
     let mut active_viewer: Option<ViewerSession> = None;
 
     let hostname_str = hostname::get()
@@ -150,21 +176,72 @@ pub async fn run_engine_loop(
         .and_then(|s| s.into_string().ok())
         .unwrap_or_else(|| "ShareDesk-Node".into());
 
-    // Initial connection attempt
-    connect_signaling(
+    // Initial signaling connection
+    if connect_signaling(
         &cfg.server_url,
         &cfg.identity,
+        cfg.display_host_id,
         &hostname_str,
         account_token.clone(),
         &mut sig_handle,
         &mut sig_events,
         &mut ice_servers,
         &evt_tx,
+        true,
     )
-    .await;
+    .await
+    {
+        reconnect_attempt = 0;
+    } else {
+        reconnect_attempt = 1;
+    }
 
     loop {
+        let reconnect_delay = Duration::from_millis(match reconnect_attempt {
+            0 | 1 => 2_000,
+            2 => 4_000,
+            3 => 7_000,
+            _ => 10_000,
+        });
+
         tokio::select! {
+            // 1. Automatic 24/7 signaling reconnection whenever disconnected
+            _ = async {
+                if sig_handle.is_none() {
+                    tokio::time::sleep(reconnect_delay).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                info!(attempt = reconnect_attempt + 1, server = %cfg.server_url, "reconnecting to ShareDesk signaling server...");
+                if connect_signaling(
+                    &cfg.server_url,
+                    &cfg.identity,
+                    cfg.display_host_id,
+                    &hostname_str,
+                    account_token.clone(),
+                    &mut sig_handle,
+                    &mut sig_events,
+                    &mut ice_servers,
+                    &evt_tx,
+                    false,
+                ).await {
+                    reconnect_attempt = 0;
+                } else {
+                    reconnect_attempt = reconnect_attempt.saturating_add(1);
+                }
+            }
+
+            // 2. Reclaim dead/disconnected HostSessions automatically
+            Some(closed_sid) = host_cleanup_rx.recv() => {
+                if let Some(host) = host_sessions.remove(&closed_sid) {
+                    host.close().await;
+                    let _ = evt_tx.send(EngineEvent::HostSessionCount(host_sessions.len()));
+                    info!(%closed_sid, remaining = host_sessions.len(), "cleaned up terminated HostSession");
+                }
+            }
+
+            // 3. UI & CLI commands
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     UiCommand::ConnectServer { server_url } => {
@@ -173,23 +250,101 @@ pub async fn run_engine_loop(
                             server_url: cfg.server_url.clone(),
                         }
                         .save(&cfg.config_path);
-                        connect_signaling(
+                        if connect_signaling(
                             &cfg.server_url,
                             &cfg.identity,
+                            cfg.display_host_id,
                             &hostname_str,
                             account_token.clone(),
                             &mut sig_handle,
                             &mut sig_events,
                             &mut ice_servers,
                             &evt_tx,
-                        ).await;
+                            true,
+                        ).await {
+                            reconnect_attempt = 0;
+                        } else {
+                            reconnect_attempt = 1;
+                        }
                     }
 
-                    UiCommand::UpdatePasswords { temp_password: tp, unattended_hash: uh } => {
-                        temp_password = tp;
+                    UiCommand::UpdateTempPassword { temp_password: tp } => {
+                        temp_password = tp.clone();
+                        #[cfg(target_os = "windows")]
+                        if cfg.host_managed_by_service {
+                            crate::windows_service::sync_service_runtime_state(
+                                &temp_password,
+                                unattended_hash.as_deref(),
+                            );
+                        }
+                    }
+
+                    UiCommand::UpdateUnattendedPassword { unattended_hash: uh } => {
                         unattended_hash = uh.clone();
-                        cfg.identity.unattended_password_hash = uh;
+                        cfg.identity.unattended_password_hash = uh.clone();
                         let _ = cfg.identity.save(&cfg.identity_path);
+                        #[cfg(target_os = "windows")]
+                        if cfg.host_managed_by_service {
+                            crate::windows_service::sync_service_runtime_state(
+                                &temp_password,
+                                uh.as_deref(),
+                            );
+                        }
+                    }
+
+                    UiCommand::EnableLinuxKmsLockScreen => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let cmd = "set -e; FF=$(command -v ffmpeg); install -d -m 0755 /usr/local/lib/sharedesk; cp -f \"$FF\" /usr/local/lib/sharedesk/ffmpeg-kms; chmod 0755 /usr/local/lib/sharedesk/ffmpeg-kms; setcap cap_sys_admin+ep /usr/local/lib/sharedesk/ffmpeg-kms";
+                            match std::process::Command::new("pkexec")
+                                .args(["sh", "-c", cmd])
+                                .status()
+                            {
+                                Ok(st) if st.success() => {
+                                    let _ = evt_tx.send(EngineEvent::StatusNotice(
+                                        "Captura de pantalla de bloqueo REAL (Linux KMS) activada correctamente.".into(),
+                                    ));
+                                }
+                                _ => {
+                                    let _ = evt_tx.send(EngineEvent::ServerError(
+                                        "No se pudo activar por pkexec; ejecuta: sudo ./scripts/enable-linux-lockscreen.sh".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    UiCommand::ResetWaylandPortal => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let _ = sharedesk_capture::wayland_portal::clear_restore_token();
+                            sharedesk_capture::wayland_portal::prewarm_wayland_portal();
+                            let _ = evt_tx.send(EngineEvent::StatusNotice(
+                                "Selector de pantallas Wayland abierto: marca tus monitores para acceso permanente (incluso con pantalla bloqueada).".into(),
+                            ));
+                        }
+                    }
+
+                    UiCommand::InstallWindowsService => {
+                        match crate::windows_service::install_windows_service(&cfg.config_dir) {
+                            Ok(msg) => {
+                                let _ = evt_tx.send(EngineEvent::StatusNotice(msg));
+                            }
+                            Err(err) => {
+                                let _ = evt_tx.send(EngineEvent::ServerError(err));
+                            }
+                        }
+                    }
+
+                    UiCommand::UninstallWindowsService => {
+                        match crate::windows_service::uninstall_windows_service() {
+                            Ok(msg) => {
+                                let _ = evt_tx.send(EngineEvent::StatusNotice(msg));
+                            }
+                            Err(err) => {
+                                let _ = evt_tx.send(EngineEvent::ServerError(err));
+                            }
+                        }
                     }
 
                     UiCommand::ConnectToPeer { target_id, password, quality } => {
@@ -208,7 +363,7 @@ pub async fn run_engine_loop(
                             }
                         } else {
                             let _ = evt_tx.send(EngineEvent::ServerError(
-                                "No conectado al servidor de señalización".into(),
+                                "Reconectando al servidor de señalización, intenta en unos segundos...".into(),
                             ));
                         }
                     }
@@ -351,12 +506,24 @@ pub async fn run_engine_loop(
                 }
             }
 
-            Some(server_msg) = async {
+            // 4. Server signaling stream (properly detects None when WebSocket closes!)
+            maybe_server_msg = async {
                 match sig_events.as_mut() {
                     Some(rx) => rx.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
+                let Some(server_msg) = maybe_server_msg else {
+                    warn!("signaling WebSocket disconnected; scheduling automatic reconnect");
+                    sig_handle = None;
+                    sig_events = None;
+                    reconnect_attempt = 1;
+                    let _ = evt_tx.send(EngineEvent::ServerDisconnected(
+                        "Señalización desconectada — reconectando automáticamente...".into(),
+                    ));
+                    continue;
+                };
+
                 match server_msg {
                     ServerToClient::IncomingSession {
                         session_id,
@@ -365,6 +532,21 @@ pub async fn run_engine_loop(
                         access_password,
                         quality,
                     } => {
+                        // Reload unattended hash and synced temporary password from disk if updated by GUI
+                        if let Ok(disk_id) = DeviceIdentity::load_or_create(&cfg.identity_path) {
+                            if disk_id.unattended_password_hash.is_some() {
+                                unattended_hash = disk_id.unattended_password_hash;
+                            }
+                        }
+                        if let Ok(synced_tp) =
+                            std::fs::read_to_string(cfg.config_dir.join("temp_password.txt"))
+                        {
+                            let clean_tp = synced_tp.trim();
+                            if !clean_tp.is_empty() {
+                                temp_password = clean_tp.to_string();
+                            }
+                        }
+
                         let matches_temp = !temp_password.is_empty()
                             && access_password.trim().eq_ignore_ascii_case(&temp_password);
                         let matches_unattended = unattended_hash
@@ -374,6 +556,16 @@ pub async fn run_engine_loop(
 
                         if matches_temp || matches_unattended {
                             info!(%session_id, from = %from_device_id, "accepting authenticated incoming session");
+                            // Clean up any lingering sessions from the exact same peer or stale failed peers
+                            if host_sessions.len() >= 4 {
+                                let oldest = host_sessions.keys().next().copied();
+                                if let Some(old_sid) = oldest {
+                                    if let Some(old_host) = host_sessions.remove(&old_sid) {
+                                        old_host.close().await;
+                                    }
+                                }
+                            }
+
                             if let Some(handle) = &sig_handle {
                                 let _ = handle.send(ClientToServer::AcceptSession { session_id });
                                 let host_cfg = HostSessionConfig {
@@ -383,7 +575,13 @@ pub async fn run_engine_loop(
                                     force_synthetic_capture: cfg.force_synthetic,
                                     download_dir: None,
                                 };
-                                match HostSession::start(host_cfg, handle.clone()).await {
+                                match HostSession::start_with_cleanup(
+                                    host_cfg,
+                                    handle.clone(),
+                                    Some(host_cleanup_tx.clone()),
+                                )
+                                .await
+                                {
                                     Ok(host) => {
                                         host_sessions.insert(session_id, host);
                                         let _ = evt_tx.send(EngineEvent::HostSessionCount(host_sessions.len()));
@@ -507,13 +705,15 @@ pub async fn run_engine_loop(
 async fn connect_signaling(
     server_url: &str,
     identity: &DeviceIdentity,
+    display_host_id: DeviceId,
     hostname: &str,
     account_token: Option<String>,
     sig_handle: &mut Option<SignalingHandle>,
     sig_events: &mut Option<mpsc::UnboundedReceiver<ServerToClient>>,
     ice_servers: &mut Vec<IceServerConfig>,
     evt_tx: &mpsc::UnboundedSender<EngineEvent>,
-) {
+    emit_error_banner: bool,
+) -> bool {
     match SignalingClient::connect(server_url, identity, hostname.to_string(), account_token).await
     {
         Ok(client) => {
@@ -521,17 +721,20 @@ async fn connect_signaling(
             *sig_handle = Some(client.handle);
             *sig_events = Some(client.events);
             let _ = evt_tx.send(EngineEvent::ServerConnected {
-                device_id: client.device_id,
+                device_id: display_host_id,
                 ice_count: ice_servers.len(),
             });
+            true
         }
         Err(err) => {
             *sig_handle = None;
             *sig_events = None;
-            let _ = evt_tx.send(EngineEvent::ServerError(format!(
-                "No se pudo conectar al servidor ({server_url}): {err:#}"
-            )));
+            if emit_error_banner {
+                let _ = evt_tx.send(EngineEvent::ServerError(format!(
+                    "No se pudo conectar al servidor ({server_url}): {err:#} (reintentando automáticamente...)"
+                )));
+            }
+            false
         }
     }
 }
-

@@ -23,6 +23,7 @@ egui = "0.29"
 hostname = "0.4"
 serde.workspace = true
 serde_json.workspace = true
+sharedesk-capture.workspace = true
 sharedesk-codec.workspace = true
 sharedesk-net.workspace = true
 sharedesk-proto.workspace = true

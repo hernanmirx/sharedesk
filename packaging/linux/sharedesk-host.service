@@ -6,6 +6,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/sharedesk --headless-host --server https://your-sharedesk-server:8443
+AmbientCapabilities=CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_SYS_ADMIN
 Restart=always
 RestartSec=3
 Environment=RUST_LOG=info
