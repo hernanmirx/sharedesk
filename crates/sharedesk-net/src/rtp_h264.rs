@@ -23,6 +23,14 @@ impl H264RtpDepacketizer {
         }
     }
 
+    /// Clear any partially assembled NAL/FU-A state (used on display switch or decoder reset).
+    pub fn reset(&mut self) {
+        self.current_au.clear();
+        self.fu_buffer.clear();
+        self.in_fu = false;
+        self.last_timestamp = None;
+    }
+
     /// Push one RTP packet payload + header metadata.
     /// Returns `Some(annex_b_frame)` whenever a complete Access Unit finishes.
     pub fn push_rtp(
@@ -112,6 +120,89 @@ impl H264RtpDepacketizer {
     }
 }
 
+/// Iterate over raw NAL units (excluding Annex-B start codes) in an Annex-B Access Unit.
+fn iter_annex_b_nals(annex_b: &[u8]) -> Vec<&[u8]> {
+    let mut positions = Vec::new();
+    let mut i = 0;
+    while i + 3 <= annex_b.len() {
+        if annex_b[i] == 0 && annex_b[i + 1] == 0 {
+            if annex_b[i + 2] == 1 {
+                positions.push((i, 3usize));
+                i += 3;
+                continue;
+            } else if i + 4 <= annex_b.len() && annex_b[i + 2] == 0 && annex_b[i + 3] == 1 {
+                positions.push((i, 4usize));
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let mut out = Vec::with_capacity(positions.len());
+    for (idx, &(pos, sc_len)) in positions.iter().enumerate() {
+        let start = pos + sc_len;
+        let end = positions
+            .get(idx + 1)
+            .map(|&(next_pos, _)| next_pos)
+            .unwrap_or(annex_b.len());
+        if start < end {
+            out.push(&annex_b[start..end]);
+        }
+    }
+    out
+}
+
+/// Returns true if an Annex-B H.264 Access Unit contains an IDR keyframe slice (NAL type 5).
+pub fn annex_b_contains_idr(annex_b: &[u8]) -> bool {
+    iter_annex_b_nals(annex_b)
+        .into_iter()
+        .any(|nal| !nal.is_empty() && (nal[0] & 0x1f) == 5)
+}
+
+/// Returns true if an Annex-B H.264 Access Unit already contains both SPS (7) and PPS (8).
+pub fn annex_b_has_sps_pps(annex_b: &[u8]) -> bool {
+    let mut has_sps = false;
+    let mut has_pps = false;
+    for nal in iter_annex_b_nals(annex_b) {
+        if nal.is_empty() {
+            continue;
+        }
+        match nal[0] & 0x1f {
+            7 => has_sps = true,
+            8 => has_pps = true,
+            _ => {}
+        }
+    }
+    has_sps && has_pps
+}
+
+/// Extract the latest SPS (type 7) and PPS (type 8) NAL units prefixed with 4-byte Annex-B start codes.
+pub fn extract_sps_pps(annex_b: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let mut sps = None;
+    let mut pps = None;
+    for nal in iter_annex_b_nals(annex_b) {
+        if nal.is_empty() {
+            continue;
+        }
+        match nal[0] & 0x1f {
+            7 => {
+                let mut v = Vec::with_capacity(4 + nal.len());
+                v.extend_from_slice(&[0, 0, 0, 1]);
+                v.extend_from_slice(nal);
+                sps = Some(v);
+            }
+            8 => {
+                let mut v = Vec::with_capacity(4 + nal.len());
+                v.extend_from_slice(&[0, 0, 0, 1]);
+                v.extend_from_slice(nal);
+                pps = Some(v);
+            }
+            _ => {}
+        }
+    }
+    (sps, pps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +231,18 @@ mod tests {
             0, 0, 0, 1, 0x65, 0xaa, 0xbb, 0xcc, 0xdd,
         ];
         assert_eq!(au, expected);
+        assert!(annex_b_contains_idr(&au));
+        assert!(annex_b_has_sps_pps(&au));
+        let (sps, pps) = extract_sps_pps(&au);
+        assert_eq!(sps.unwrap(), vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f]);
+        assert_eq!(pps.unwrap(), vec![0, 0, 0, 1, 0x68, 0xce, 0x38]);
+
+        // Non-IDR P-frame check & reset
+        let p_frame = vec![0, 0, 0, 1, 0x41, 0x9a, 0x01];
+        assert!(!annex_b_contains_idr(&p_frame));
+        assert!(!annex_b_has_sps_pps(&p_frame));
+        depkt.reset();
+        assert!(depkt.push_rtp(&fu_end, 9001, true).is_none());
     }
 }
 

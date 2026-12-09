@@ -83,6 +83,7 @@ export class WebRtcViewerSession {
   private readonly pc: RTCPeerConnection;
 
   private videoStream: MediaStream | null = null;
+  private ownsVideoStream = false;
   private audioTracks: any[] = [];
   private controlDc: ControlDataChannelLike | null = null;
   private remoteDescSet = false;
@@ -97,6 +98,9 @@ export class WebRtcViewerSession {
   private disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private lastVideoBytes = 0;
   private lastStatsTs = 0;
+  private lastKeyframeReqTs = 0;
+  private awaitingDisplaySwitchFrame = false;
+  private framesAtSwitch = 0;
 
   private displays: DisplayInfo[] = [];
   private activeDisplay = 0;
@@ -228,16 +232,26 @@ export class WebRtcViewerSession {
 
       if (track.kind === 'video') {
         track.enabled = true;
-        if (this.videoStream) {
+        if (this.videoStream && this.ownsVideoStream) {
           try {
             this.videoStream.release(false);
           } catch {
             // ignore
           }
         }
-        const stream = new MediaStream([track]);
-        this.videoStream = stream;
-        this.callbacks.onStreamReady(stream.toURL());
+        // Prefer the native remote MediaStream already registered by react-native-webrtc
+        // in PeerConnectionObserver.remoteStreams to avoid async mediaStreamAddTrack races.
+        const remoteStream = event?.streams?.[0] as MediaStream | undefined;
+        if (remoteStream && typeof remoteStream.toURL === 'function') {
+          this.videoStream = remoteStream;
+          this.ownsVideoStream = false;
+          this.callbacks.onStreamReady(remoteStream.toURL());
+        } else {
+          const stream = new MediaStream([track]);
+          this.videoStream = stream;
+          this.ownsVideoStream = true;
+          this.callbacks.onStreamReady(stream.toURL());
+        }
       }
     });
 
@@ -562,6 +576,8 @@ export class WebRtcViewerSession {
   }
 
   sendSelectDisplay(index: number): void {
+    this.framesAtSwitch = this.stats.framesDecoded;
+    this.awaitingDisplaySwitchFrame = true;
     this.sendControl({ SelectDisplay: index });
   }
 
@@ -570,6 +586,7 @@ export class WebRtcViewerSession {
   }
 
   sendRequestKeyframe(): void {
+    this.lastKeyframeReqTs = Date.now();
     this.sendControl('RequestKeyframe');
   }
 
@@ -643,6 +660,10 @@ export class WebRtcViewerSession {
           this.lastVideoBytes = bytes;
           this.lastStatsTs = now;
 
+          if (this.awaitingDisplaySwitchFrame && framesDecoded > this.framesAtSwitch) {
+            this.awaitingDisplaySwitchFrame = false;
+          }
+
           this.stats = {
             ...this.stats,
             decodeFps: fps,
@@ -651,6 +672,17 @@ export class WebRtcViewerSession {
             framesDecoded,
           };
           this.emitStats();
+
+          // Automatic black-screen / monitor-switch recovery: if the DataChannel is open
+          // but MediaCodec hasn't decoded a frame yet (or hasn't resumed after switching
+          // monitor), request a fresh IDR keyframe every 1.5 s until video renders.
+          if (
+            this.stats.dataChannelOpen &&
+            (framesDecoded === 0 || this.awaitingDisplaySwitchFrame) &&
+            now - this.lastKeyframeReqTs >= 1500
+          ) {
+            this.sendRequestKeyframe();
+          }
           break;
         }
       }
@@ -683,12 +715,15 @@ export class WebRtcViewerSession {
       // ignore
     }
 
-    try {
-      this.videoStream?.release(false);
-    } catch {
-      // ignore
+    if (this.ownsVideoStream) {
+      try {
+        this.videoStream?.release(false);
+      } catch {
+        // ignore
+      }
     }
     this.videoStream = null;
+    this.ownsVideoStream = false;
     this.audioTracks = [];
     this.callbacks.onStreamReady(null);
     this.callbacks.onClosed(reason, {

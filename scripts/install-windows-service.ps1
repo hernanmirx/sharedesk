@@ -15,12 +15,18 @@ if (-not (Test-Path $SourceExe)) {
 
 $TargetDir = Join-Path $env:ProgramData "ShareDesk"
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+icacls.exe "$TargetDir" /grant "*S-1-5-32-545:(OI)(CI)M" | Out-Null
 
 sc.exe stop ShareDeskHost 2>$null | Out-Null
 Start-Sleep -Milliseconds 600
 
 $TargetExe = Join-Path $TargetDir "sharedesk.exe"
 Copy-Item -Force $SourceExe $TargetExe
+
+$SourceFfmpeg = Join-Path (Split-Path $SourceExe) "ffmpeg.exe"
+if (Test-Path $SourceFfmpeg) {
+    Copy-Item -Force $SourceFfmpeg (Join-Path $TargetDir "ffmpeg.exe")
+}
 
 $UserCfgDir = Join-Path $env:APPDATA "sharedesk\ShareDesk\config"
 if (Test-Path (Join-Path $UserCfgDir "config.json")) {

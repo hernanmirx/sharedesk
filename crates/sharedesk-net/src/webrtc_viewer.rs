@@ -1,12 +1,12 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
 use tokio::sync::RwLock;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;
@@ -31,7 +31,9 @@ use sharedesk_proto::{
 use crate::file_transfer::{
     handle_incoming_file_msg, send_file_over_dc, FileTransferState, TransferRecord,
 };
-use crate::rtp_h264::H264RtpDepacketizer;
+use crate::rtp_h264::{
+    annex_b_contains_idr, annex_b_has_sps_pps, extract_sps_pps, H264RtpDepacketizer,
+};
 use crate::signaling::SignalingHandle;
 use crate::webrtc_host::to_rtc_ice_servers;
 
@@ -80,6 +82,7 @@ pub struct ViewerSession {
     pub shared: Arc<Mutex<ViewerSharedState>>,
     stop_flag: Arc<AtomicBool>,
     mute_audio: Arc<AtomicBool>,
+    pending_display_switch: Arc<AtomicBool>,
     signaling: SignalingHandle,
     remote_desc_set: Arc<AtomicBool>,
     pending_ice: Arc<Mutex<Vec<RTCIceCandidateInit>>>,
@@ -136,6 +139,8 @@ impl ViewerSession {
         let file_state = Arc::new(Mutex::new(FileTransferState::new(download_dir)));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mute_audio = Arc::new(AtomicBool::new(silent_audio));
+        let display_epoch = Arc::new(AtomicU64::new(0));
+        let pending_display_switch = Arc::new(AtomicBool::new(false));
 
         // Forward ICE candidates to host (always include non-empty sdp_mid/sdp_mline_index)
         {
@@ -206,6 +211,8 @@ impl ViewerSession {
             let file_state_c = Arc::clone(&file_state);
             let shared_c = Arc::clone(&shared);
             let stop_c = Arc::clone(&stop_flag);
+            let disp_epoch_c = Arc::clone(&display_epoch);
+            let pending_sw_c = Arc::clone(&pending_display_switch);
 
             pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
                 let dc_holder_c = Arc::clone(&dc_holder_c);
@@ -213,6 +220,8 @@ impl ViewerSession {
                 let file_state_c = Arc::clone(&file_state_c);
                 let shared_c = Arc::clone(&shared_c);
                 let stop_c = Arc::clone(&stop_c);
+                let disp_epoch_c = Arc::clone(&disp_epoch_c);
+                let pending_sw_c = Arc::clone(&pending_sw_c);
                 Box::pin(async move {
                     let label = dc.label().to_string();
                     info!(%label, "viewer received WebRTC DataChannel");
@@ -240,8 +249,12 @@ impl ViewerSession {
                     *dc_holder_c.write().await = Some(Arc::clone(&dc));
 
                     let shared_msg = Arc::clone(&shared_c);
+                    let disp_epoch_msg = Arc::clone(&disp_epoch_c);
+                    let pending_sw_msg = Arc::clone(&pending_sw_c);
                     dc.on_message(Box::new(move |msg: WebRtcDcMsg| {
                         let shared_msg = Arc::clone(&shared_msg);
+                        let disp_epoch_msg = Arc::clone(&disp_epoch_msg);
+                        let pending_sw_msg = Arc::clone(&pending_sw_msg);
                         Box::pin(async move {
                             let Ok(decoded) = DataChannelMessage::from_bytes(&msg.data) else {
                                 return;
@@ -258,8 +271,12 @@ impl ViewerSession {
                                 }
                                 DataChannelMessage::Telemetry(tele) => {
                                     if let Ok(mut st) = shared_msg.lock() {
+                                        let changed = tele.active_display != st.active_display;
                                         st.active_display = tele.active_display;
                                         st.stats.host_telemetry = tele;
+                                        if changed {
+                                            disp_epoch_msg.fetch_add(1, Ordering::SeqCst);
+                                        }
                                     }
                                 }
                                 DataChannelMessage::DisplayList(list) => {
@@ -269,7 +286,11 @@ impl ViewerSession {
                                 }
                                 DataChannelMessage::ActiveDisplay(idx) => {
                                     if let Ok(mut st) = shared_msg.lock() {
-                                        st.active_display = idx;
+                                        let explicit = pending_sw_msg.swap(false, Ordering::SeqCst);
+                                        if idx != st.active_display || explicit {
+                                            st.active_display = idx;
+                                            disp_epoch_msg.fetch_add(1, Ordering::SeqCst);
+                                        }
                                     }
                                 }
                                 DataChannelMessage::ClipboardText(text) => {
@@ -309,11 +330,15 @@ impl ViewerSession {
             let shared_c = Arc::clone(&shared);
             let stop_c = Arc::clone(&stop_flag);
             let mute_c = Arc::clone(&mute_audio);
+            let dc_for_kf = Arc::clone(&dc_holder);
+            let disp_epoch_v = Arc::clone(&display_epoch);
 
             pc.on_track(Box::new(move |track, _receiver, _transceiver| {
                 let shared_c = Arc::clone(&shared_c);
                 let stop_c = Arc::clone(&stop_c);
                 let mute_c = Arc::clone(&mute_c);
+                let dc_for_kf = Arc::clone(&dc_for_kf);
+                let disp_epoch_v = Arc::clone(&disp_epoch_v);
                 tokio::spawn(async move {
                     let mime = track.codec().capability.mime_type.to_lowercase();
                     info!(%mime, "viewer attached remote RTP track");
@@ -357,6 +382,13 @@ impl ViewerSession {
                     let mut depacketizer = H264RtpDepacketizer::new();
                     let mut decoder: Option<LowLatencyDecoder> = None;
                     let mut active_dims = (1280u32, 720u32);
+                    let mut seen_epoch = disp_epoch_v.load(Ordering::SeqCst);
+                    let mut awaiting_keyframe = true;
+                    let mut need_restart = false;
+                    let mut cached_sps: Option<Vec<u8>> = None;
+                    let mut cached_pps: Option<Vec<u8>> = None;
+                    let mut last_decoded_at = Instant::now();
+                    let mut last_kf_req = Instant::now() - Duration::from_secs(10);
                     let mut window_start = Instant::now();
                     let mut window_frames = 0u32;
                     let mut window_bytes = 0usize;
@@ -384,8 +416,29 @@ impl ViewerSession {
                             })
                             .unwrap_or(active_dims);
 
-                        if decoder.is_none() || desired_dims != active_dims {
+                        let cur_epoch = disp_epoch_v.load(Ordering::SeqCst);
+                        let decoder_dead = decoder.as_mut().map(|d| d.has_exited()).unwrap_or(false);
+                        let dims_changed = desired_dims != active_dims;
+                        let epoch_changed = cur_epoch != seen_epoch;
+
+                        if decoder.is_none()
+                            || dims_changed
+                            || epoch_changed
+                            || decoder_dead
+                            || need_restart
+                        {
+                            if dims_changed || epoch_changed {
+                                cached_sps = None;
+                                cached_pps = None;
+                            }
+                            let was_crash_recovery = decoder_dead || need_restart;
+                            seen_epoch = cur_epoch;
                             active_dims = desired_dims;
+                            depacketizer.reset();
+                            awaiting_keyframe = true;
+                            need_restart = false;
+                            last_decoded_at = Instant::now();
+
                             match LowLatencyDecoder::start(
                                 VideoCodec::H264,
                                 active_dims.0,
@@ -395,6 +448,12 @@ impl ViewerSession {
                                     decoder = Some(d);
                                     if let Ok(mut st) = shared_c.lock() {
                                         st.stats.last_error = None;
+                                    }
+                                    if was_crash_recovery
+                                        && last_kf_req.elapsed() >= Duration::from_millis(600)
+                                    {
+                                        request_host_keyframe(&dc_for_kf).await;
+                                        last_kf_req = Instant::now();
                                     }
                                 }
                                 Err(err) => {
@@ -415,16 +474,56 @@ impl ViewerSession {
                             rtp_pkt.header.timestamp,
                             rtp_pkt.header.marker,
                         ) {
-                            if let Some(dec) = decoder.as_mut() {
-                                if let Err(err) = dec.push_annex_b(&au) {
-                                    debug!("decoder push error: {err}");
+                            let (sps, pps) = extract_sps_pps(&au);
+                            if sps.is_some() {
+                                cached_sps = sps;
+                            }
+                            if pps.is_some() {
+                                cached_pps = pps;
+                            }
+
+                            let mut payload_to_decode = au;
+                            if awaiting_keyframe {
+                                if !annex_b_contains_idr(&payload_to_decode) {
+                                    if last_kf_req.elapsed() >= Duration::from_millis(900) {
+                                        request_host_keyframe(&dc_for_kf).await;
+                                        last_kf_req = Instant::now();
+                                    }
+                                    continue;
                                 }
-                                if let Some(frame) = dec.take_latest_frame() {
+                                if !annex_b_has_sps_pps(&payload_to_decode) {
+                                    if let (Some(s), Some(p)) = (&cached_sps, &cached_pps) {
+                                        let mut combined =
+                                            Vec::with_capacity(s.len() + p.len() + payload_to_decode.len());
+                                        combined.extend_from_slice(s);
+                                        combined.extend_from_slice(p);
+                                        combined.extend_from_slice(&payload_to_decode);
+                                        payload_to_decode = combined;
+                                    }
+                                }
+                                awaiting_keyframe = false;
+                            }
+
+                            if let Some(dec) = decoder.as_mut() {
+                                if let Err(err) = dec.push_annex_b(&payload_to_decode) {
+                                    warn!("decoder push error ({err}); scheduling automatic decoder restart");
+                                    need_restart = true;
+                                } else if let Some(frame) = dec.take_latest_frame() {
+                                    last_decoded_at = Instant::now();
                                     window_frames += 1;
                                     if let Ok(mut st) = shared_c.lock() {
                                         st.latest_frame = Some(frame);
                                         st.frame_generation = st.frame_generation.wrapping_add(1);
                                         st.stats.frames_received += 1;
+                                    }
+                                } else if last_decoded_at.elapsed() >= Duration::from_secs(2) {
+                                    if last_kf_req.elapsed() >= Duration::from_millis(1200) {
+                                        request_host_keyframe(&dc_for_kf).await;
+                                        last_kf_req = Instant::now();
+                                    }
+                                    if last_decoded_at.elapsed() >= Duration::from_secs(4) {
+                                        warn!("video decoder stalled for >4s despite incoming RTP; restarting decoder");
+                                        need_restart = true;
                                     }
                                 }
                             }
@@ -455,6 +554,7 @@ impl ViewerSession {
             shared,
             stop_flag,
             mute_audio,
+            pending_display_switch,
             signaling,
             remote_desc_set: Arc::new(AtomicBool::new(false)),
             pending_ice: Arc::new(Mutex::new(Vec::new())),
@@ -466,6 +566,7 @@ impl ViewerSession {
     }
 
     pub async fn select_display(&self, index: usize) {
+        self.pending_display_switch.store(true, Ordering::SeqCst);
         if let Some(dc) = self.dc.read().await.as_ref() {
             if let Ok(bytes) = DataChannelMessage::SelectDisplay(index).to_bytes() {
                 let _ = dc.send(&Bytes::from(bytes)).await;
@@ -549,6 +650,14 @@ impl ViewerSession {
             reason: Some("viewer disconnected".into()),
         });
         let _ = self.pc.close().await;
+    }
+}
+
+async fn request_host_keyframe(dc_holder: &Arc<RwLock<Option<Arc<RTCDataChannel>>>>) {
+    if let Some(dc) = dc_holder.read().await.as_ref() {
+        if let Ok(bytes) = DataChannelMessage::RequestKeyframe.to_bytes() {
+            let _ = dc.send(&Bytes::from(bytes)).await;
+        }
     }
 }
 

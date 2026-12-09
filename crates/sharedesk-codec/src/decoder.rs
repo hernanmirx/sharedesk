@@ -175,6 +175,10 @@ impl LowLatencyDecoder {
     pub fn finish(&mut self) {
         self.stdin.take();
     }
+
+    pub fn has_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
 }
 
 impl Drop for LowLatencyDecoder {

@@ -105,6 +105,7 @@ impl ZeroCopyPipeWireEncoder {
         let fps_clamped = fps.clamp(15, 120);
         let kbps = bitrate_kbps.clamp(500, 50_000);
         let src_arg = format!("path={node_id}");
+        let va_caps = format!("video/x-raw(memory:VAMemory),format=NV12,width={width},height={height}");
         let caps_size = format!("video/x-raw,width={width},height={height}");
         let bitrate_arg = format!("bitrate={kbps}");
         let keyint = fps_clamped.min(30);
@@ -119,16 +120,18 @@ impl ZeroCopyPipeWireEncoder {
                     &src_arg,
                     "do-timestamp=true",
                     "keepalive-time=50",
+                    "resend-last=true",
                     "!",
                     "vapostproc",
                     "!",
-                    &caps_size,
+                    &va_caps,
                     "!",
                     "vah264enc",
                     "rate-control=cbr",
                     &bitrate_arg,
                     &keyint_arg,
                     "b-frames=0",
+                    "aud=true",
                     "!",
                     "video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au",
                     "!",
@@ -147,6 +150,7 @@ impl ZeroCopyPipeWireEncoder {
                     &src_arg,
                     "do-timestamp=true",
                     "keepalive-time=50",
+                    "resend-last=true",
                     "!",
                     "videoconvert",
                     "!",
@@ -258,6 +262,22 @@ impl ZeroCopyPipeWireEncoder {
 
 impl Drop for ZeroCopyPipeWireEncoder {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            // Gracefully send SIGTERM first so gst-launch-1.0 cleanly releases its PipeWire
+            // stream node and VA-API surfaces before switching monitors.
+            let _ = Command::new("kill")
+                .args(["-TERM", &self.child.id().to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            for _ in 0..20 {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

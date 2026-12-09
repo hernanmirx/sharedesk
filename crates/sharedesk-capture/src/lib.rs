@@ -158,6 +158,7 @@ pub struct AdaptiveLinuxWaylandCapturer {
     displays: Vec<DisplayInfo>,
     kms: Option<linux_kms::LinuxKmsCapturer>,
     portal: Option<wayland_portal::WaylandPortalCapturer>,
+    portal_failures: u32,
     last_init_attempt: Option<std::time::Instant>,
 }
 
@@ -199,6 +200,7 @@ impl AdaptiveLinuxWaylandCapturer {
             displays,
             kms: None,
             portal: None,
+            portal_failures: 0,
             last_init_attempt: None,
         };
         this.ensure_backend();
@@ -241,7 +243,9 @@ impl AdaptiveLinuxWaylandCapturer {
                 if let Ok(mut p) =
                     wayland_portal::WaylandPortalCapturer::new(self.max_width, self.max_height)
                 {
-                    if self.active_display < p.displays().len() {
+                    if self.active_display < p.displays().len()
+                        && self.active_display != p.active_display()
+                    {
                         let _ = p.select_display(self.active_display);
                     }
                     let (w, h) = p.dimensions();
@@ -249,12 +253,15 @@ impl AdaptiveLinuxWaylandCapturer {
                     self.height = h;
                     self.displays = p.displays();
                     self.portal = Some(p);
+                    self.portal_failures = 0;
                     return;
                 }
                 if let Ok(mut kms) =
                     linux_kms::LinuxKmsCapturer::new(self.max_width, self.max_height, 60)
                 {
-                    if self.active_display < kms.displays().len() {
+                    if self.active_display < kms.displays().len()
+                        && self.active_display != kms.active_display()
+                    {
                         let _ = kms.select_display(self.active_display);
                     }
                     let (w, h) = kms.dimensions();
@@ -330,9 +337,13 @@ impl ScreenCapturer for AdaptiveLinuxWaylandCapturer {
 
         if let Some(portal) = &mut self.portal {
             match portal.next_frame() {
-                Ok(frame) => return Ok(frame),
+                Ok(frame) => {
+                    self.portal_failures = 0;
+                    return Ok(frame);
+                }
                 Err(CaptureError::DesktopLocked) => {
                     self.portal = None;
+                    self.portal_failures = 0;
                     self.last_init_attempt = None;
                     self.ensure_backend();
                     if let Some(kms) = &mut self.kms {
@@ -340,7 +351,19 @@ impl ScreenCapturer for AdaptiveLinuxWaylandCapturer {
                     }
                     return Err(CaptureError::DesktopLocked);
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    self.portal_failures = self.portal_failures.saturating_add(1);
+                    // If the PipeWire pipeline exited or timed out repeatedly (e.g. stale portal
+                    // node after monitor switch), drop the dead reader, refresh the portal session
+                    // (preserving restore_token) and fall back to KMS if available.
+                    if self.portal_failures >= 2 {
+                        self.portal = None;
+                        self.portal_failures = 0;
+                        wayland_portal::WaylandPortalSession::invalidate_shared();
+                        self.last_init_attempt = None;
+                    }
+                    return Err(err);
+                }
             }
         }
 

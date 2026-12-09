@@ -437,8 +437,11 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub fn is_windows_service_running() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     std::process::Command::new("sc.exe")
         .args(["query", "ShareDeskHost"])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("RUNNING"))

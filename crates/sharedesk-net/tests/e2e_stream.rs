@@ -217,18 +217,21 @@ async fn full_account_signaling_and_webrtc_h264_streaming_e2e() {
     assert_eq!(result.2, 320);
     assert_eq!(result.3, 240);
 
-    // 6. Test live Multi-Monitor switching (Monitor 0 -> Monitor 1)
+    // 6. Test live Multi-Monitor switching (Monitor 0 -> Monitor 1) and verify video keeps decoding!
+    let frames_before_switch = viewer_shared.lock().unwrap().stats.frames_received;
     viewer_session.select_display(1).await;
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(6), async {
         loop {
-            if viewer_shared.lock().unwrap().active_display == 1 {
+            let st = viewer_shared.lock().unwrap();
+            if st.active_display == 1 && st.stats.frames_received >= frames_before_switch + 3 {
                 break;
             }
+            drop(st);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("timed out waiting for live multi-monitor switch to display 1");
+    .expect("timed out waiting for live multi-monitor switch + resumed video decoding on display 1");
 
     // 7. Test Bidirectional File Transfer over `sharedesk-files` DataChannel with SHA-256 verification
     let payload_v2h: Vec<u8> = (0..(96 * 1024)).map(|i| ((i * 31 + 7) % 251) as u8).collect();

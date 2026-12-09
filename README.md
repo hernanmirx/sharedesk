@@ -47,15 +47,25 @@ sharedesk/
   *(O haz clic en **"🔓 Habilitar Pantalla de Bloqueo Real (Linux KMS)"** directamente dentro de la ventana de ShareDesk).*
 
 ### Windows
-- **Rust MSVC / MinGW** y **FFmpeg** en el `PATH` (o `ffmpeg.exe` junto a `sharedesk.exe`).
-- Captura **DXGI Desktop Duplication** (con fallback GDI y auto-recuperación al bloquear/desbloquear), audio loopback **WASAPI** e inyección **Win32 SendInput** se compilan nativamente con:
-  ```powershell
-  cargo build --release --bins
-  ```
+- **Instalador todo-en-uno (`ShareDesk-Setup-0.2.0-x64.exe`, sin instalaciones adicionales):**
+  - Incluye `sharedesk.exe` (sin dependencias de Visual C++ Redistributable), `ffmpeg.exe` estático x64 (codificación H.264/HEVC/AV1 HW+SW y audio Opus), accesos directos, regla de Firewall de Windows y configuración opcional del servicio 24/7 (`ShareDeskHost`) para ver y desbloquear la pantalla de bloqueo de Windows.
+  - Para generarlo desde Linux (requiere `mingw-w64-gcc` y `wine`):
+    ```bash
+    ./scripts/build-windows-installer.sh
+    ```
+  - Para generarlo nativamente en Windows (requiere Rust e Inno Setup 6):
+    ```powershell
+    .\scripts\build-windows-installer.ps1
+    ```
+- **Compilación manual:**
+  - Captura **DXGI Desktop Duplication** (con fallback GDI y auto-recuperación al bloquear/desbloquear), audio loopback **WASAPI** e inyección **Win32 SendInput** se compilan nativamente con:
+    ```powershell
+    cargo build --release --bins
+    ```
 - **Acceso y desbloqueo remoto en pantalla de bloqueo de Windows (`Winlogon`):**
-  1. Abre `sharedesk.exe`, configura tu **contraseña fija** de acceso desatendido y haz clic en **"🔓 Habilitar acceso en Pantalla de Bloqueo (Servicio Windows)"** (o ejecuta `sharedesk.exe --install-service` / `scripts\install-windows-service.ps1` como Administrador).
-  2. El servicio `ShareDeskHost` (`LocalSystem`) mantendrá tu ID de 9 dígitos en línea 24/7 incluso con la pantalla bloqueada o recién reiniciado Windows.
-- También incluye [build.yml](.github/workflows/build.yml) para generar automáticamente `sharedesk.exe` y `sharedesk-server.exe` en GitHub Actions.
+  1. Si usaste el instalador y dejaste marcada la opción de servicio 24/7, ya queda activo automáticamente.
+  2. En modo portable: abre `sharedesk.exe`, configura tu **contraseña fija** de acceso desatendido y haz clic en **"🔓 Habilitar acceso en Pantalla de Bloqueo (Servicio Windows)"** (o ejecuta `sharedesk.exe --install-service` / `scripts\install-windows-service.ps1` como Administrador).
+- También incluye [build.yml](.github/workflows/build.yml) para generar automáticamente `ShareDesk-Setup-<versión>-x64.exe`, `sharedesk.exe` y `sharedesk-server.exe` en GitHub Actions.
 
 ---
 

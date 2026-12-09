@@ -109,7 +109,7 @@ export const ViewerScreen: React.FC = () => {
   const displayFps =
     stats.decodeFps > 0
       ? Math.round(stats.decodeFps)
-      : tele
+      : stats.framesDecoded > 0 && tele
         ? Math.round(tele.capture_fps)
         : 0;
   const displayRtt = stats.rttMs > 0 ? stats.rttMs.toFixed(1) : '--';
@@ -165,14 +165,14 @@ export const ViewerScreen: React.FC = () => {
     <View style={styles.root}>
       <StatusBar hidden />
 
-      {/* Remote WebRTC H.264 Video View (mounted immediately so hardware MediaCodec primes right away) */}
+      {/* Remote WebRTC H.264 Video View (zOrder=1 media-overlay avoids Android opaque-root black occlusion while staying beneath RN HUD/modals) */}
       {streamUrl && (
         <RTCView
           key={streamUrl}
           streamURL={streamUrl}
           objectFit="contain"
-          style={{ width: winWidth, height: winHeight }}
-          zOrder={0}
+          style={StyleSheet.absoluteFill}
+          zOrder={1}
           onDimensionsChange={(ev: any) => {
             const w = ev?.nativeEvent?.width;
             const h = ev?.nativeEvent?.height;
@@ -239,7 +239,7 @@ export const ViewerScreen: React.FC = () => {
           <Text style={styles.hudMetric}>{displayFps} FPS</Text>
           <Text style={styles.hudSep}>·</Text>
           <Text style={styles.hudMetric}>{displayRtt} ms</Text>
-          {stats.framesDecoded === 0 && stats.videoPacketsReceived > 0 && (
+          {stats.framesDecoded === 0 && (
             <>
               <Text style={styles.hudSep}>·</Text>
               <Text style={[styles.hudSub, { color: COLORS.warning }]}>

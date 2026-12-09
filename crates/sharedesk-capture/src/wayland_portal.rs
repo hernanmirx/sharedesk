@@ -70,6 +70,14 @@ impl WaylandPortalSession {
         Ok(opened)
     }
 
+    /// Close and drop the cached process-wide portal session (preserving the saved restore token
+    /// on disk) so the next call to `get_or_open_shared` opens fresh PipeWire node IDs silently.
+    pub fn invalidate_shared() {
+        if let Ok(mut guard) = SHARED_PORTAL_SESSION.lock() {
+            *guard = None;
+        }
+    }
+
     /// Open a Wayland `xdg-desktop-portal` ScreenCast session allowing 1 or multiple monitors.
     pub fn open(max_width: u32, max_height: u32) -> Result<Self, CaptureError> {
         if std::env::var_os("WAYLAND_DISPLAY").is_none() {
@@ -211,8 +219,7 @@ impl WaylandPortalCapturer {
     fn stop_gst_reader(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            graceful_stop_child(&mut c);
         }
         self._reader_thread.take();
     }
@@ -241,6 +248,7 @@ impl WaylandPortalCapturer {
                 &format!("path={}", stream.node_id),
                 "do-timestamp=true",
                 "keepalive-time=50",
+                "resend-last=true",
                 "!",
                 "videoconvert",
                 "!",
@@ -344,10 +352,20 @@ impl ScreenCapturer for WaylandPortalCapturer {
         if crate::lock_screen::is_host_session_locked() {
             return Err(CaptureError::DesktopLocked);
         }
-        for _ in 0..35 {
+        // Wait up to ~2.5s for the first frame after a monitor switch (gst-launch-1.0 + PipeWire
+        // negotiation on a secondary monitor often takes 350-900ms), while exiting immediately
+        // if gst-launch-1.0 dies.
+        for _ in 0..250 {
             if let Ok(guard) = self.latest_frame.lock() {
                 if let Some(frame) = guard.as_ref() {
                     return Ok(frame.clone());
+                }
+            }
+            if let Some(child) = self.child.as_mut() {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return Err(CaptureError::CaptureFailed(
+                        "gst-launch-1.0 pipewiresrc exited unexpectedly".into(),
+                    ));
                 }
             }
             thread::sleep(Duration::from_millis(10));
@@ -630,6 +648,22 @@ async fn run_portal_screencast_once(
     }
 
     Ok((session, streams))
+}
+
+fn graceful_stop_child(child: &mut Child) {
+    // Send SIGTERM first so gst-launch-1.0 cleanly detaches its PipeWire stream node
+    // before falling back to SIGKILL (abrupt SIGKILL can leave KWin/Mutter PipeWire nodes stalled).
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    for _ in 0..20 {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn fit_even_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {

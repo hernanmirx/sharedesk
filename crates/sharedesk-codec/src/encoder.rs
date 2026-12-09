@@ -212,7 +212,17 @@ impl LowLatencyEncoder {
             "hevc_amf" => {
                 cmd.args(["-usage", "ultralowlatency", "-rc", "cbr"]);
             }
-            "h264_mf" | "hevc_mf" => {
+            "h264_mf" => {
+                cmd.args([
+                    "-profile:v",
+                    "baseline",
+                    "-rate_control",
+                    "cbr",
+                    "-scenario",
+                    "display_remoting",
+                ]);
+            }
+            "hevc_mf" => {
                 cmd.args(["-rate_control", "cbr", "-scenario", "display_remoting"]);
             }
             "libx265" => {

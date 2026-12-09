@@ -22,7 +22,12 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
+use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 
@@ -178,7 +183,7 @@ impl HostSession {
         cleanup_tx: Option<mpsc::UnboundedSender<Uuid>>,
     ) -> Result<Self> {
         let mut media_engine = MediaEngine::default();
-        media_engine.register_default_codecs()?;
+        register_host_codecs(&mut media_engine)?;
 
         let mut registry = Registry::new();
         registry = register_default_interceptors(registry, &mut media_engine)?;
@@ -201,7 +206,8 @@ impl HostSession {
 
         let pc = Arc::new(api.new_peer_connection(rtc_config).await?);
 
-        // Attach H.264 low-latency video track (matches any H.264 profile-level-id negotiated with peer)
+        // Attach H.264 low-latency video track (Constrained Baseline packetization-mode=1 preferred
+        // for full Android MediaCodec / iOS VideoToolbox / Desktop compatibility)
         let video_track = Arc::new(TrackLocalStaticSample::new(
             RTCRtpCodecCapability {
                 mime_type: MIME_TYPE_H264.to_owned(),
@@ -210,12 +216,12 @@ impl HostSession {
             "sharedesk-video".to_owned(),
             "sharedesk-stream".to_owned(),
         ));
-        let _rtp_sender = pc
+        let video_rtp_sender = pc
             .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
             .await?;
 
         // Attach Opus low-latency audio track (48 kHz stereo, 20 ms frames) if enabled
-        let audio_track = if cfg.quality.enable_audio {
+        let (audio_track, audio_rtp_sender) = if cfg.quality.enable_audio {
             let track = Arc::new(TrackLocalStaticSample::new(
                 RTCRtpCodecCapability {
                     mime_type: MIME_TYPE_OPUS.to_owned(),
@@ -224,12 +230,13 @@ impl HostSession {
                 "sharedesk-audio".to_owned(),
                 "sharedesk-stream".to_owned(),
             ));
-            let _ = pc
+            let sender = pc
                 .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
-                .await?;
-            Some(track)
+                .await
+                .ok();
+            (Some(track), sender)
         } else {
-            None
+            (None, None)
         };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -241,6 +248,43 @@ impl HostSession {
         let display_changed = Arc::new(AtomicBool::new(false));
         let peer_uses_json = Arc::new(AtomicBool::new(false));
         let cursor_norm = Arc::new(Mutex::new((0.5f32, 0.5f32)));
+
+        // Continuously read RTCP feedback on video_rtp_sender so webrtc-rs NACK/RTCP interceptors
+        // function properly AND mobile libwebrtc PLI/FIR keyframe requests trigger immediate IDRs!
+        {
+            let stop_rtcp = Arc::clone(&stop_flag);
+            let kf_flag = Arc::clone(&keyframe_requested);
+            let kf_notify = Arc::clone(&keyframe_notify);
+            tokio::spawn(async move {
+                while !stop_rtcp.load(Ordering::SeqCst) {
+                    match video_rtp_sender.read_rtcp().await {
+                        Ok((packets, _)) => {
+                            for pkt in packets {
+                                let any_pkt = pkt.as_any();
+                                if any_pkt.downcast_ref::<PictureLossIndication>().is_some()
+                                    || any_pkt.downcast_ref::<FullIntraRequest>().is_some()
+                                {
+                                    debug!("received RTCP PLI/FIR from viewer; scheduling IDR keyframe");
+                                    kf_flag.store(true, Ordering::SeqCst);
+                                    kf_notify.notify_one();
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        if let Some(a_sender) = audio_rtp_sender {
+            let stop_rtcp = Arc::clone(&stop_flag);
+            tokio::spawn(async move {
+                while !stop_rtcp.load(Ordering::SeqCst) {
+                    if a_sender.read_rtcp().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
 
         // 1. Control DataChannel (input + telemetry + clipboard + multi-monitor + RTT)
         let dc = pc.create_data_channel("sharedesk-control", None).await?;
@@ -588,6 +632,81 @@ impl HostSession {
     }
 }
 
+/// Register strictly compliant WebRTC H.264 (`packetization-mode=1`, Constrained Baseline first)
+/// and Opus codecs on the Host `MediaEngine`.
+///
+/// Unlike `MediaEngine::register_default_codecs()` in `webrtc-rs 0.12` (which advertises duplicate
+/// payload type 127 and `packetization-mode=0` profiles incompatible with `H264Payloader` STAP-A/FU-A
+/// and mobile `libwebrtc` hardware decoders), this guarantees clean negotiation with Android MediaCodec,
+/// iOS VideoToolbox, browsers, and Desktop viewers.
+fn register_host_codecs(media_engine: &mut MediaEngine) -> Result<()> {
+    let video_rtcp_feedback = vec![
+        RTCPFeedback {
+            typ: "goog-remb".to_owned(),
+            parameter: "".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "ccm".to_owned(),
+            parameter: "fir".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: "".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: "pli".to_owned(),
+        },
+    ];
+
+    for (pt, fmtp) in [
+        (
+            102,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+        ),
+        (
+            104,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+        ),
+        (
+            106,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032",
+        ),
+    ] {
+        media_engine.register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_H264.to_owned(),
+                    clock_rate: 90_000,
+                    channels: 0,
+                    sdp_fmtp_line: fmtp.to_owned(),
+                    rtcp_feedback: video_rtcp_feedback.clone(),
+                },
+                payload_type: pt,
+                ..Default::default()
+            },
+            RTPCodecType::Video,
+        )?;
+    }
+
+    media_engine.register_codec(
+        RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_OPUS.to_owned(),
+                clock_rate: 48_000,
+                channels: 2,
+                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                rtcp_feedback: vec![],
+            },
+            payload_type: 111,
+            ..Default::default()
+        },
+        RTPCodecType::Audio,
+    )?;
+
+    Ok(())
+}
+
 fn send_dc_msg(
     rt: &tokio::runtime::Handle,
     dc: &Arc<RTCDataChannel>,
@@ -705,20 +824,27 @@ fn run_wayland_zero_copy_pipeline(
         query_linux_virtual_desktop_bounds, WaylandPortalSession,
     };
 
-    let portal = WaylandPortalSession::get_or_open_shared(
+    let mut portal = WaylandPortalSession::get_or_open_shared(
         cfg.quality.max_width,
         cfg.quality.max_height,
     )
     .map_err(|e| anyhow::anyhow!(e))?;
-    let displays: Vec<DisplayInfo> = portal.streams.iter().map(|s| s.display.clone()).collect();
+    let mut displays: Vec<DisplayInfo> =
+        portal.streams.iter().map(|s| s.display.clone()).collect();
     let os_bounds = query_linux_virtual_desktop_bounds();
-    let mut active_idx = displays
-        .iter()
-        .position(|d| d.is_primary)
-        .unwrap_or(0);
+    let mut active_idx = if display_changed.swap(false, Ordering::SeqCst) {
+        desired_display
+            .load(Ordering::SeqCst)
+            .min(portal.streams.len().saturating_sub(1))
+    } else {
+        displays.iter().position(|d| d.is_primary).unwrap_or(0)
+    };
+    let mut portal_refreshed = false;
 
     while !stop_flag.load(Ordering::SeqCst) {
         if is_host_session_locked() {
+            desired_display.store(active_idx, Ordering::SeqCst);
+            display_changed.store(true, Ordering::SeqCst);
             anyhow::bail!("session locked; handing over to DRM/KMS scanout for native lock screen");
         }
 
@@ -728,14 +854,23 @@ fn run_wayland_zero_copy_pipeline(
         *pointer_map.lock().unwrap() =
             PointerMapping::from_displays(&displays, active_idx, os_bounds);
 
-        let mut zc_enc = ZeroCopyPipeWireEncoder::start(
+        let mut zc_enc = match ZeroCopyPipeWireEncoder::start(
             stream.node_id,
             width,
             height,
             cfg.quality.target_fps,
             cfg.quality.bitrate_kbps,
-        )?;
+        ) {
+            Ok(enc) => enc,
+            Err(err) => {
+                desired_display.store(active_idx, Ordering::SeqCst);
+                display_changed.store(true, Ordering::SeqCst);
+                return Err(err.into());
+            }
+        };
         let enc_name = zc_enc.backend_name().to_string();
+        // Send DisplayList, ActiveDisplay, AND updated Telemetry (width/height) IMMEDIATELY
+        // so the Viewer can resize/reset its decoder BEFORE the first IDR keyframe arrives!
         send_dc_msg(
             rt_handle,
             dc,
@@ -748,6 +883,23 @@ fn run_wayland_zero_copy_pipeline(
             peer_uses_json,
             DataChannelMessage::ActiveDisplay(active_idx),
         );
+        send_dc_msg(
+            rt_handle,
+            dc,
+            peer_uses_json,
+            DataChannelMessage::Telemetry(HostTelemetry {
+                width,
+                height,
+                encoder_name: enc_name.clone(),
+                capture_fps: 0.0,
+                encode_ms: 0.5,
+                bitrate_kbps: cfg.quality.bitrate_kbps,
+                zero_copy_gpu: true,
+                active_display: active_idx,
+                host_locked: false,
+                can_remote_unlock,
+            }),
+        );
 
         let started_at = Instant::now();
         let mut got_first_pkt = false;
@@ -756,6 +908,8 @@ fn run_wayland_zero_copy_pipeline(
 
         while !stop_flag.load(Ordering::SeqCst) {
             if is_host_session_locked() {
+                desired_display.store(active_idx, Ordering::SeqCst);
+                display_changed.store(true, Ordering::SeqCst);
                 anyhow::bail!(
                     "session locked mid-stream; handing over to DRM/KMS scanout for native lock screen"
                 );
@@ -763,22 +917,25 @@ fn run_wayland_zero_copy_pipeline(
 
             if display_changed.swap(false, Ordering::SeqCst) {
                 let target = desired_display.load(Ordering::SeqCst);
-                if target < portal.streams.len() && target != active_idx {
+                if target < portal.streams.len() {
                     active_idx = target;
+                    portal_refreshed = false;
                     info!(active_display = active_idx, "switching Zero-Copy Wayland monitor");
                     break;
                 }
             }
 
-            if keyframe_requested.swap(false, Ordering::SeqCst)
-                && started_at.elapsed() >= Duration::from_millis(800)
+            if keyframe_requested.load(Ordering::SeqCst)
+                && started_at.elapsed() >= Duration::from_millis(350)
             {
+                keyframe_requested.store(false, Ordering::SeqCst);
                 info!("restarting Zero-Copy encoder to emit immediate IDR keyframe");
                 break;
             }
 
             if let Some(pkt) = zc_enc.recv_packet_timeout(Duration::from_millis(45)) {
                 got_first_pkt = true;
+                portal_refreshed = false;
                 frames_in_window += 1;
                 let sample = Sample {
                     data: Bytes::from(pkt.data),
@@ -789,6 +946,29 @@ fn run_wayland_zero_copy_pipeline(
             } else if zc_enc.has_exited()
                 || (!got_first_pkt && started_at.elapsed() >= Duration::from_secs(4))
             {
+                // First try silently refreshing the cached PipeWire portal session (using the
+                // saved restore token) in case a monitor's PipeWire node_id went stale.
+                if !portal_refreshed {
+                    portal_refreshed = true;
+                    warn!(
+                        active_display = active_idx,
+                        "zero-copy PipeWire stream stalled or exited; refreshing Wayland portal session"
+                    );
+                    drop(zc_enc);
+                    WaylandPortalSession::invalidate_shared();
+                    if let Ok(fresh) = WaylandPortalSession::get_or_open_shared(
+                        cfg.quality.max_width,
+                        cfg.quality.max_height,
+                    ) {
+                        portal = fresh;
+                        displays = portal.streams.iter().map(|s| s.display.clone()).collect();
+                        active_idx = active_idx.min(portal.streams.len().saturating_sub(1));
+                        break;
+                    }
+                }
+                // Preserve the requested monitor when handing over to the standard/KMS pipeline!
+                desired_display.store(active_idx, Ordering::SeqCst);
+                display_changed.store(true, Ordering::SeqCst);
                 anyhow::bail!(
                     "zero-copy pipeline produced no frames; falling back to KMS/standard pipeline"
                 );
@@ -865,6 +1045,15 @@ fn run_standard_capture_pipeline(
         }
     };
 
+    // If a specific monitor was already requested (e.g. handed over from Zero-Copy fallback),
+    // select it immediately before creating the initial encoder so we stay on the chosen display.
+    if display_changed.swap(false, Ordering::SeqCst) {
+        let target = desired_display.load(Ordering::SeqCst);
+        if target < capturer.displays().len() && target != capturer.active_display() {
+            let _ = capturer.select_display(target);
+        }
+    }
+
     let (mut width, mut height) = capturer.dimensions();
     let mut displays = capturer.displays();
     let mut active_idx = capturer.active_display();
@@ -940,12 +1129,6 @@ fn run_standard_capture_pipeline(
                     height = new_h;
                     *pointer_map.lock().unwrap() =
                         PointerMapping::from_displays(&displays, active_idx, os_bounds);
-                    send_dc_msg(
-                        rt_handle,
-                        dc,
-                        peer_uses_json,
-                        DataChannelMessage::ActiveDisplay(active_idx),
-                    );
                     enc_cfg = make_enc_cfg(width, height, prefer_hw);
                     out_width = enc_cfg.out_width.unwrap_or(width);
                     out_height = enc_cfg.out_height.unwrap_or(height);
@@ -963,7 +1146,41 @@ fn run_standard_capture_pipeline(
                             break;
                         }
                     }
-                    info!(display = %disp.name, width, height, "switched active monitor");
+                    // Send DisplayList, ActiveDisplay, and updated Telemetry (out_width/out_height)
+                    // IMMEDIATELY so Viewer resets/resizes its decoder BEFORE the new IDR arrives.
+                    send_dc_msg(
+                        rt_handle,
+                        dc,
+                        peer_uses_json,
+                        DataChannelMessage::DisplayList(displays.clone()),
+                    );
+                    send_dc_msg(
+                        rt_handle,
+                        dc,
+                        peer_uses_json,
+                        DataChannelMessage::ActiveDisplay(active_idx),
+                    );
+                    send_dc_msg(
+                        rt_handle,
+                        dc,
+                        peer_uses_json,
+                        DataChannelMessage::Telemetry(HostTelemetry {
+                            width: out_width,
+                            height: out_height,
+                            encoder_name: encoder_name.clone(),
+                            capture_fps: 0.0,
+                            encode_ms: 0.0,
+                            bitrate_kbps: enc_cfg.bitrate_kbps,
+                            zero_copy_gpu: false,
+                            active_display: active_idx,
+                            host_locked: is_host_session_locked(),
+                            can_remote_unlock,
+                        }),
+                    );
+                    last_telemetry = Instant::now();
+                    frames_in_window = 0;
+                    encode_ms_acc = 0.0;
+                    info!(display = %disp.name, width, height, out_width, out_height, "switched active monitor");
                 }
                 Err(err) => {
                     warn!("monitor switch failed: {err}");
@@ -971,10 +1188,11 @@ fn run_standard_capture_pipeline(
             }
         }
 
-        // Honor RequestKeyframe from Viewer (e.g. mobile join or manual refresh)
-        if keyframe_requested.swap(false, Ordering::SeqCst)
-            && encoder_started_at.elapsed() >= Duration::from_millis(800)
+        // Honor RequestKeyframe from Viewer (only consume flag once cooldown has elapsed!)
+        if keyframe_requested.load(Ordering::SeqCst)
+            && encoder_started_at.elapsed() >= Duration::from_millis(350)
         {
+            keyframe_requested.store(false, Ordering::SeqCst);
             info!("restarting encoder to emit immediate IDR keyframe");
             encoder.finish();
             if let Ok(new_enc) = LowLatencyEncoder::start(enc_cfg.clone()) {

@@ -492,6 +492,23 @@ impl ScreenCapturer for DxgiCapturer {
                 }
             };
 
+            // On a freshly opened DXGI output (e.g. right after switching to an idle secondary
+            // monitor), the first AcquireNextFrame can return metadata-only with LastPresentTime == 0
+            // and an uninitialized/black surface. Seed from GDI instead of locking in a black frame.
+            if frame_info.LastPresentTime == 0 && !self.has_real_frame {
+                let _ = self.duplication.as_ref().unwrap().ReleaseFrame();
+                if let Some(rgba) = try_capture_gdi(&active_info) {
+                    self.last_frame = rgba;
+                    self.has_real_frame = true;
+                }
+                return Ok(CapturedFrame {
+                    width: self.width,
+                    height: self.height,
+                    timestamp_us: CapturedFrame::now_us(),
+                    rgba: self.last_frame.clone(),
+                });
+            }
+
             let texture: ID3D11Texture2D = match res.cast() {
                 Ok(t) => t,
                 Err(e) => {
