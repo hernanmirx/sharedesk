@@ -14,7 +14,7 @@ use tower_http::trace::TraceLayer;
 
 use sharedesk_proto::{
     AuthTokenResponse, BindDeviceRequest, DeviceId, DeviceLookupResponse, DeviceRecord,
-    LoginRequest, RegisterAccountRequest,
+    DirectoryEntry, LoginRequest, RegisterAccountRequest,
 };
 
 use crate::db::DbError;
@@ -29,6 +29,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/devices/bind", post(bind_device))
         .route("/api/v1/devices/:device_id", delete(unbind_device))
         .route("/api/v1/devices/:device_id/status", get(device_status))
+        .route("/api/v1/directory", get(directory))
         .route("/ws", get(ws::ws_handler))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -165,3 +166,24 @@ async fn device_status(
     }
 }
 
+
+async fn directory(
+    State(state): State<Arc<AppState>>,
+) -> Json<Vec<DirectoryEntry>> {
+    let mut hosts: Vec<DirectoryEntry> = state
+        .peers
+        .iter()
+        .map(|peer| DirectoryEntry {
+            device_id: peer.device_id,
+            hostname: peer.hostname.clone(),
+            os: peer.os,
+        })
+        .collect();
+    hosts.sort_by(|a, b| {
+        a.hostname
+            .to_lowercase()
+            .cmp(&b.hostname.to_lowercase())
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    Json(hosts)
+}

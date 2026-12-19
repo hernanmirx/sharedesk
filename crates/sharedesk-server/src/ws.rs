@@ -10,7 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use sharedesk_proto::{
@@ -164,6 +164,23 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     break;
                 }
 
+                if let Some(existing) = state.peers.get(&derived_id) {
+                    if existing.connection_id != connection_id && !existing.tx.is_closed() {
+                        warn!(
+                            device_id = %derived_id,
+                            old_connection = %existing.connection_id,
+                            new_connection = %connection_id,
+                            "rejecting duplicate signaling connection for device id"
+                        );
+                        let _ = out_tx.send(ServerToClient::Error {
+                            message: format!(
+                                "device {derived_id} is already connected from another instance; close the other ShareDesk window"
+                            ),
+                        });
+                        break;
+                    }
+                }
+
                 state.peers.insert(
                     derived_id,
                     ConnectedPeer {
@@ -233,8 +250,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                             accepted: false,
                         },
                     );
-                    debug!(%session_id, viewer = %viewer_id, host = %target_id, "session requested");
+                    info!(%session_id, viewer = %viewer_id, host = %target_id, "session requested");
                 } else {
+                    warn!(%session_id, viewer = %viewer_id, host = %target_id, "session rejected: host offline");
                     let _ = out_tx.send(ServerToClient::SessionRejected {
                         session_id,
                         reason: format!("device {} is offline", target_id),
@@ -254,6 +272,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     session.accepted = true;
                     session.viewer_id
                 };
+                info!(%session_id, host = %host_id, viewer = %viewer_id, "session accepted by host");
                 state.send_to(
                     viewer_id,
                     ServerToClient::SessionAccepted {
@@ -267,6 +286,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 let Some(host_id) = authed_device else { continue };
                 if let Some((_, session)) = state.sessions.remove(&session_id) {
                     if session.host_id == host_id {
+                        info!(%session_id, host = %host_id, viewer = %session.viewer_id, %reason, "session rejected by host");
                         state.send_to(
                             session.viewer_id,
                             ServerToClient::SessionRejected { session_id, reason },
@@ -352,7 +372,13 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         info!(%device_id, "device disconnected");
         state.cleanup_peer(device_id, connection_id);
     }
-    writer_task.abort();
+    drop(out_tx);
+    if tokio::time::timeout(Duration::from_secs(2), writer_task)
+        .await
+        .is_err()
+    {
+        warn!("timed out flushing final signaling messages to client");
+    }
 }
 
 fn peer_counterparty(state: &AppState, session_id: Uuid, from_id: DeviceId) -> Option<DeviceId> {

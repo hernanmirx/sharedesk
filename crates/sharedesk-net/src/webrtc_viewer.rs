@@ -15,6 +15,7 @@ use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_message::DataChannelMessage as WebRtcDcMsg;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
@@ -179,6 +180,20 @@ impl ViewerSession {
                     info!(%session_id, ?ice_state, "viewer ICE state changed");
                     if let Ok(mut s) = shared_c.lock() {
                         s.stats.ice_state = format!("{ice_state:?}");
+                        match ice_state {
+                            RTCIceConnectionState::Connected
+                            | RTCIceConnectionState::Completed => {
+                                s.stats.last_error = None;
+                            }
+                            RTCIceConnectionState::Failed => {
+                                if s.stats.last_error.is_none() {
+                                    s.stats.last_error = Some(
+                                        "ICE Failed: no se pudo establecer conexión UDP/TURN con el host (verifica STUN/TURN y firewall)".into(),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 })
             }));
@@ -193,6 +208,12 @@ impl ViewerSession {
                     info!(%session_id, ?state, "viewer peer connection state changed");
                     if let Ok(mut s) = shared_c.lock() {
                         s.stats.connection_state = format!("{state:?}");
+                        if state == RTCPeerConnectionState::Failed {
+                            s.stats.last_error = Some(format!(
+                                "Conexión WebRTC Failed (ICE: {})",
+                                s.stats.ice_state
+                            ));
+                        }
                     }
                     if matches!(
                         state,
@@ -606,13 +627,32 @@ impl ViewerSession {
             let _ = self.pc.add_ice_candidate(cand).await;
         }
         let answer = self.pc.create_answer(None).await?;
-        let answer_sdp = answer.sdp.clone();
+        let fallback_sdp = answer.sdp.clone();
+        let mut gather_done = self.pc.gathering_complete_promise().await;
+        self.pc.set_local_description(answer).await?;
+        let _ = tokio::time::timeout(Duration::from_millis(800), gather_done.recv()).await;
+        let answer_sdp = self
+            .pc
+            .local_description()
+            .await
+            .map(|d| d.sdp)
+            .unwrap_or(fallback_sdp);
         self.signaling.send(ClientToServer::SdpAnswer {
             session_id: self.session_id,
             sdp: answer_sdp,
         })?;
-        self.pc.set_local_description(answer).await?;
         Ok(())
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn failure_reason(&self) -> Option<String> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.stats.last_error.clone())
     }
 
     pub async fn add_ice_candidate(

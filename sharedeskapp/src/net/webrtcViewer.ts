@@ -394,10 +394,37 @@ export class WebRtcViewerSession {
     const answer = await this.pc.createAnswer();
     await this.pc.setLocalDescription(answer as any);
 
-    const answerSdp = (answer as { sdp?: string })?.sdp;
+    await this.waitForIceGathering(800);
+
+    const answerSdp =
+      (this.pc as any).localDescription?.sdp ?? (answer as { sdp?: string })?.sdp;
     if (answerSdp) {
       this.signaling.sendSdpAnswer(this.sessionId, answerSdp);
     }
+  }
+
+  private waitForIceGathering(timeoutMs: number): Promise<void> {
+    const pcAny = this.pc as any;
+    if (pcAny.iceGatheringState === 'complete') {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        pcAny.removeEventListener?.('icegatheringstatechange', onChange);
+        resolve();
+      };
+      const onChange = () => {
+        if (pcAny.iceGatheringState === 'complete') {
+          finish();
+        }
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      pcAny.addEventListener?.('icegatheringstatechange', onChange);
+    });
   }
 
   async addRemoteIceCandidate(

@@ -4,6 +4,7 @@ mod config;
 mod engine;
 mod keep_awake;
 mod keymap;
+mod recents;
 mod ui;
 mod windows_service;
 
@@ -206,6 +207,9 @@ fn main() -> anyhow::Result<()> {
         identity
     };
 
+    let recents_store = recents::RecentsStore::open(&cfg_dir);
+    let saved_recents = recents_store.load();
+
     let engine = EngineHandle::spawn(EngineConfig {
         server_url: server_url.clone(),
         config_dir: cfg_dir,
@@ -255,6 +259,8 @@ fn main() -> anyhow::Result<()> {
                 has_unattended,
                 gpu_summary,
                 service_running,
+                recents_store,
+                saved_recents,
             )))
         }),
     )

@@ -1,17 +1,18 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, ColorImage, Context, Pos2, Rect, RichText, TextureHandle, TextureOptions, Vec2};
 
 use sharedesk_net::{TransferDirection, TransferStatus, ViewerSharedState};
 use sharedesk_proto::{
     generate_temporary_password, hash_access_secret, AccountProfile, DeviceId, DeviceRecord,
-    InputEvent, MouseButton, StreamQuality, VideoCodec,
+    DirectoryEntry, InputEvent, MouseButton, StreamQuality, VideoCodec,
 };
 
 use crate::engine::{EngineEvent, EngineHandle, UiCommand};
 use crate::keymap::{egui_key_to_keycode, is_non_text_control_key};
+use crate::recents::{unix_now, RecentConnection, RecentsStore};
 
 struct ActiveViewerUi {
     host_device_id: DeviceId,
@@ -57,6 +58,15 @@ pub struct ShareDeskApp {
     bind_alias: String,
     devices: Vec<DeviceRecord>,
 
+    // Global online directory
+    directory: Vec<DirectoryEntry>,
+    directory_error: Option<String>,
+    last_directory_refresh: Option<Instant>,
+
+    // Saved recent connections (encrypted at rest)
+    recents_store: RecentsStore,
+    recents: Vec<RecentConnection>,
+
     // Notifications
     status_banner: Option<(String, bool)>,
 
@@ -74,6 +84,8 @@ impl ShareDeskApp {
         gpu_summary: String,
         #[allow(dead_code)]
     windows_service_active: bool,
+        recents_store: RecentsStore,
+        recents: Vec<RecentConnection>,
     ) -> Self {
         Self {
             engine,
@@ -98,6 +110,11 @@ impl ShareDeskApp {
             account_profile: None,
             bind_alias: String::new(),
             devices: Vec::new(),
+            directory: Vec::new(),
+            directory_error: None,
+            last_directory_refresh: None,
+            recents_store,
+            recents,
             status_banner: None,
             viewer: None,
         }
@@ -135,6 +152,14 @@ impl ShareDeskApp {
                     host_device_id,
                     shared,
                 } => {
+                    if let Some(hostname) = self.alias_for(host_device_id) {
+                        if let Some(rec) = self.recents.iter_mut().find(|r| r.target_id == host_device_id) {
+                            if rec.alias != hostname {
+                                rec.alias = hostname;
+                                self.recents_store.save(&self.recents);
+                            }
+                        }
+                    }
                     self.viewer = Some(ActiveViewerUi {
                         host_device_id,
                         shared,
@@ -168,8 +193,76 @@ impl ShareDeskApp {
                 EngineEvent::DevicesLoaded(devs) => {
                     self.devices = devs;
                 }
+                EngineEvent::DirectoryLoaded(hosts) => {
+                    self.directory = hosts;
+                    self.directory_error = None;
+                }
+                EngineEvent::DirectoryError(err) => {
+                    self.directory_error = Some(err);
+                }
             }
         }
+    }
+
+    fn alias_for(&self, target_id: DeviceId) -> Option<String> {
+        if let Some(rec) = self.recents.iter().find(|r| r.target_id == target_id) {
+            if !rec.alias.trim().is_empty() {
+                return Some(rec.alias.clone());
+            }
+        }
+        if let Some(dev) = self.devices.iter().find(|d| d.device_id == target_id) {
+            if !dev.alias.trim().is_empty() {
+                return Some(dev.alias.clone());
+            }
+        }
+        self.directory
+            .iter()
+            .find(|h| h.device_id == target_id)
+            .map(|h| h.hostname.clone())
+    }
+
+    fn remember_recent(&mut self, target_id: DeviceId, alias: Option<String>, password: String) {
+        let alias = alias
+            .filter(|a| !a.trim().is_empty())
+            .or_else(|| self.alias_for(target_id))
+            .unwrap_or_default();
+        self.recents.retain(|r| r.target_id != target_id);
+        self.recents.insert(
+            0,
+            RecentConnection {
+                target_id,
+                alias,
+                password,
+                last_used_unix: unix_now(),
+            },
+        );
+        if self.recents.len() > 12 {
+            self.recents.truncate(12);
+        }
+        self.recents_store.save(&self.recents);
+    }
+
+    fn remove_recent(&mut self, target_id: DeviceId) {
+        self.recents.retain(|r| r.target_id != target_id);
+        self.recents_store.save(&self.recents);
+    }
+
+    fn request_connect(&mut self, target_id: DeviceId, password: String) {
+        self.target_id_input = target_id.formatted();
+        self.target_password_input = password.clone();
+        self.remember_recent(target_id, None, password.clone());
+        self.engine.send(UiCommand::ConnectToPeer {
+            target_id,
+            password,
+            quality: self.quality.clone(),
+        });
+    }
+
+    fn refresh_directory(&mut self) {
+        self.last_directory_refresh = Some(Instant::now());
+        self.engine.send(UiCommand::RefreshDirectory {
+            server_url: self.server_url.clone(),
+        });
     }
 
     fn render_viewer(&mut self, ctx: &Context) {
@@ -616,6 +709,15 @@ impl ShareDeskApp {
     }
 
     fn render_dashboard(&mut self, ctx: &Context) {
+        if self.server_online
+            && self
+                .last_directory_refresh
+                .map(|t| t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(true)
+        {
+            self.refresh_directory();
+        }
+
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -652,6 +754,7 @@ impl ShareDeskApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if let Some((msg, is_err)) = &self.status_banner {
                 let color = if *is_err {
                     Color32::from_rgb(255, 115, 115)
@@ -893,11 +996,8 @@ impl ShareDeskApp {
                     {
                         match self.target_id_input.parse::<DeviceId>() {
                             Ok(target_id) => {
-                                self.engine.send(UiCommand::ConnectToPeer {
-                                    target_id,
-                                    password: self.target_password_input.clone(),
-                                    quality: self.quality.clone(),
-                                });
+                                let password = self.target_password_input.clone();
+                                self.request_connect(target_id, password);
                             }
                             Err(_) => {
                                 self.status_banner = Some((
@@ -906,6 +1006,38 @@ impl ShareDeskApp {
                                 ));
                             }
                         }
+                    }
+
+                    if !self.recents.is_empty() {
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.label(RichText::new("Conexiones recientes (contraseña guardada)").strong());
+                        egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                            for rec in self.recents.clone() {
+                                ui.horizontal(|ui| {
+                                    let label = if rec.alias.trim().is_empty() {
+                                        rec.target_id.formatted()
+                                    } else {
+                                        format!("{} · {}", rec.alias, rec.target_id.formatted())
+                                    };
+                                    ui.label(RichText::new(label).monospace());
+                                    if ui
+                                        .small_button("Conectar")
+                                        .on_hover_text("Conectar usando la contraseña guardada")
+                                        .clicked()
+                                    {
+                                        self.request_connect(rec.target_id, rec.password.clone());
+                                    }
+                                    if ui.small_button("Cargar").clicked() {
+                                        self.target_id_input = rec.target_id.formatted();
+                                        self.target_password_input = rec.password.clone();
+                                    }
+                                    if ui.small_button("✕").clicked() {
+                                        self.remove_recent(rec.target_id);
+                                    }
+                                });
+                            }
+                        });
                     }
                 });
             });
@@ -1020,6 +1152,88 @@ impl ShareDeskApp {
                         }
                     });
                 }
+            });
+
+            ui.add_space(12.0);
+
+            // GLOBAL ONLINE DIRECTORY
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Directorio Global de Hosts en Línea");
+                    if ui.button("Actualizar ahora").clicked() {
+                        self.refresh_directory();
+                    }
+                    if let Some(last) = self.last_directory_refresh {
+                        ui.label(
+                            RichText::new(format!(
+                                "Actualizado hace {} s",
+                                last.elapsed().as_secs()
+                            ))
+                            .weak()
+                            .small(),
+                        );
+                    }
+                });
+                if let Some(err) = &self.directory_error {
+                    ui.label(
+                        RichText::new(format!("No se pudo obtener el directorio: {err}"))
+                            .color(Color32::from_rgb(255, 115, 115))
+                            .small(),
+                    );
+                }
+                let hosts: Vec<DirectoryEntry> = self
+                    .directory
+                    .iter()
+                    .filter(|h| h.device_id != self.local_device_id)
+                    .cloned()
+                    .collect();
+                if hosts.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No hay otros hosts en línea conectados al servidor en este momento.",
+                        )
+                        .weak(),
+                    );
+                } else {
+                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                        for host in hosts {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("●").color(Color32::from_rgb(70, 230, 130)),
+                                );
+                                ui.strong(&host.hostname);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "[{}] · {}",
+                                        host.device_id.formatted(),
+                                        host.os.as_str()
+                                    ))
+                                    .monospace(),
+                                );
+                                if ui.button("Seleccionar").clicked() {
+                                    self.target_id_input = host.device_id.formatted();
+                                    if let Some(rec) =
+                                        self.recents.iter().find(|r| r.target_id == host.device_id)
+                                    {
+                                        self.target_password_input = rec.password.clone();
+                                    }
+                                }
+                                if let Some(rec) =
+                                    self.recents.iter().find(|r| r.target_id == host.device_id)
+                                {
+                                    if ui
+                                        .small_button("Conectar")
+                                        .on_hover_text("Conectar usando la contraseña guardada")
+                                        .clicked()
+                                    {
+                                        self.request_connect(host.device_id, rec.password.clone());
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+            });
             });
         });
 

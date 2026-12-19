@@ -13,8 +13,8 @@ use sharedesk_net::{
 };
 use sharedesk_proto::{
     hash_access_secret, AccountProfile, BindDeviceRequest, ClientToServer, DeviceId,
-    DeviceIdentity, DeviceRecord, IceServerConfig, InputEvent, PlatformOs, ServerToClient,
-    StreamQuality,
+    DeviceIdentity, DeviceRecord, DirectoryEntry, IceServerConfig, InputEvent, PlatformOs,
+    ServerToClient, StreamQuality,
 };
 
 #[derive(Debug)]
@@ -62,6 +62,9 @@ pub enum UiCommand {
         server_url: String,
         token: String,
     },
+    RefreshDirectory {
+        server_url: String,
+    },
     BindCurrentDevice {
         server_url: String,
         token: String,
@@ -90,6 +93,8 @@ pub enum EngineEvent {
     },
     AccountError(String),
     DevicesLoaded(Vec<DeviceRecord>),
+    DirectoryLoaded(Vec<DirectoryEntry>),
+    DirectoryError(String),
 }
 
 pub struct EngineConfig {
@@ -170,6 +175,7 @@ pub async fn run_engine_loop(
     let mut host_sessions: HashMap<Uuid, HostSession> = HashMap::new();
     let (host_cleanup_tx, mut host_cleanup_rx) = mpsc::unbounded_channel::<Uuid>();
     let mut active_viewer: Option<ViewerSession> = None;
+    let mut pending_connect: Option<(DeviceId, tokio::time::Instant)> = None;
 
     let hostname_str = hostname::get()
         .ok()
@@ -241,7 +247,50 @@ pub async fn run_engine_loop(
                 }
             }
 
-            // 3. UI & CLI commands
+            // 2b. Detect failed/ended viewer media sessions and report to UI
+            _ = async {
+                if active_viewer.is_some() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let stopped_reason = active_viewer.as_ref().and_then(|viewer| {
+                    if viewer.is_stopped() {
+                        Some(
+                            viewer
+                                .failure_reason()
+                                .unwrap_or_else(|| "Conexión WebRTC finalizada".into()),
+                        )
+                    } else {
+                        None
+                    }
+                });
+                if let Some(reason) = stopped_reason {
+                    if let Some(viewer) = active_viewer.take() {
+                        viewer.close().await;
+                    }
+                    let _ = evt_tx.send(EngineEvent::ViewerEnded(reason));
+                }
+            }
+
+            // 3. Connection request timeout watchdog
+            _ = async {
+                match pending_connect.map(|(_, deadline)| deadline) {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some((target_id, _)) = pending_connect.take() {
+                    warn!(%target_id, "connection request timed out waiting for host response");
+                    let _ = evt_tx.send(EngineEvent::ServerError(format!(
+                        "Sin respuesta del equipo {} tras 12 s. Verifica que el ID esté en línea y que el host tenga ShareDesk abierto (sin otra instancia duplicada).",
+                        target_id
+                    )));
+                }
+            }
+
+            // 4. UI & CLI commands
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     UiCommand::ConnectServer { server_url } => {
@@ -349,17 +398,26 @@ pub async fn run_engine_loop(
 
                     UiCommand::ConnectToPeer { target_id, password, quality } => {
                         if let Some(handle) = &sig_handle {
-                            if let Err(err) = handle.send(ClientToServer::RequestSession {
+                            match handle.send(ClientToServer::RequestSession {
                                 target_id,
                                 access_password: password,
                                 quality,
                             }) {
-                                let _ = evt_tx.send(EngineEvent::ServerError(err.to_string()));
-                            } else {
-                                let _ = evt_tx.send(EngineEvent::StatusNotice(format!(
-                                    "Solicitando conexión a {}...",
-                                    target_id
-                                )));
+                                Ok(()) => {
+                                    pending_connect = Some((
+                                        target_id,
+                                        tokio::time::Instant::now() + Duration::from_secs(12),
+                                    ));
+                                    info!(%target_id, "requesting remote session");
+                                    let _ = evt_tx.send(EngineEvent::StatusNotice(format!(
+                                        "Solicitando conexión a {}...",
+                                        target_id
+                                    )));
+                                }
+                                Err(err) => {
+                                    warn!(%target_id, "failed to send session request: {err}");
+                                    let _ = evt_tx.send(EngineEvent::ServerError(err.to_string()));
+                                }
                             }
                         } else {
                             let _ = evt_tx.send(EngineEvent::ServerError(
@@ -369,6 +427,7 @@ pub async fn run_engine_loop(
                     }
 
                     UiCommand::DisconnectViewer => {
+                        pending_connect = None;
                         if let Some(viewer) = active_viewer.take() {
                             viewer.close().await;
                             let _ = evt_tx.send(EngineEvent::ViewerEnded("Desconectado por el usuario".into()));
@@ -477,6 +536,18 @@ pub async fn run_engine_loop(
                         }
                     }
 
+                    UiCommand::RefreshDirectory { server_url } => {
+                        let api = AccountClient::new(server_url);
+                        match api.directory().await {
+                            Ok(hosts) => {
+                                let _ = evt_tx.send(EngineEvent::DirectoryLoaded(hosts));
+                            }
+                            Err(err) => {
+                                let _ = evt_tx.send(EngineEvent::DirectoryError(err.to_string()));
+                            }
+                        }
+                    }
+
                     UiCommand::BindCurrentDevice { server_url, token, alias } => {
                         let api = AccountClient::new(server_url);
                         let req = BindDeviceRequest {
@@ -506,7 +577,7 @@ pub async fn run_engine_loop(
                 }
             }
 
-            // 4. Server signaling stream (properly detects None when WebSocket closes!)
+            // 5. Server signaling stream (properly detects None when WebSocket closes!)
             maybe_server_msg = async {
                 match sig_events.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -609,6 +680,8 @@ pub async fn run_engine_loop(
                     }
 
                     ServerToClient::SessionAccepted { session_id, host_device_id } => {
+                        pending_connect = None;
+                        info!(%session_id, host = %host_device_id, "session accepted; starting viewer");
                         if let Some(handle) = &sig_handle {
                             match ViewerSession::new(session_id, ice_servers.clone(), handle.clone()).await {
                                 Ok(viewer) => {
@@ -628,21 +701,32 @@ pub async fn run_engine_loop(
                         }
                     }
 
-                    ServerToClient::SessionRejected { reason, .. } => {
+                    ServerToClient::SessionRejected { session_id, reason } => {
+                        let target = pending_connect.take().map(|(id, _)| id);
+                        warn!(%session_id, ?target, %reason, "session rejected");
+                        let target_note = target
+                            .map(|id| format!(" por {id}"))
+                            .unwrap_or_default();
                         let _ = evt_tx.send(EngineEvent::ServerError(format!(
-                            "Conexión rechazada: {reason}"
+                            "Conexión rechazada{target_note}: {reason}"
                         )));
                     }
 
                     ServerToClient::SdpOffer { session_id, sdp, .. } => {
+                        info!(%session_id, "received SDP offer from host");
                         if let Some(viewer) = &active_viewer {
                             if viewer.session_id == session_id {
                                 if let Err(err) = viewer.handle_offer(sdp).await {
+                                    warn!(%session_id, "SDP offer error: {err}");
                                     let _ = evt_tx.send(EngineEvent::ServerError(format!(
                                         "SDP offer error: {err}"
                                     )));
                                 }
+                            } else {
+                                warn!(%session_id, active = %viewer.session_id, "ignoring SDP offer for another session");
                             }
+                        } else {
+                            warn!(%session_id, "ignoring SDP offer: no active viewer session");
                         }
                     }
 
@@ -691,6 +775,8 @@ pub async fn run_engine_loop(
                     }
 
                     ServerToClient::Error { message } => {
+                        pending_connect = None;
+                        warn!(%message, "server error");
                         let _ = evt_tx.send(EngineEvent::ServerError(message));
                     }
 

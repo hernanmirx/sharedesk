@@ -100,6 +100,13 @@ pub struct DeviceLookupResponse {
     pub os: Option<PlatformOs>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectoryEntry {
+    pub device_id: DeviceId,
+    pub hostname: String,
+    pub os: PlatformOs,
+}
+
 // ---------------------------------------------------------------------------
 // WebSocket Signaling Protocol (Client/Host <-> sharedesk-server)
 // ---------------------------------------------------------------------------

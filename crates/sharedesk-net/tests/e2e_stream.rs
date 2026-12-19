@@ -84,6 +84,14 @@ async fn full_account_signaling_and_webrtc_h264_streaming_e2e() {
     assert_eq!(devices[0].device_id, host_identity.device_id());
     assert!(devices[0].online);
 
+    let directory = api.directory().await.expect("global directory");
+    assert!(directory
+        .iter()
+        .any(|h| h.device_id == host_identity.device_id() && h.hostname == "HostPC"));
+    assert!(directory
+        .iter()
+        .any(|h| h.device_id == viewer_identity.device_id() && h.hostname == "ViewerPC"));
+
     // 4. Viewer requests session to Host's 9-digit ID
     let quality = StreamQuality {
         target_fps: 30,

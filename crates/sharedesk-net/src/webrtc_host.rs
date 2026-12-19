@@ -1344,16 +1344,68 @@ fn run_standard_capture_pipeline(
     info!("host capture/encode pipeline stopped");
 }
 
+pub(crate) const FALLBACK_STUN_URLS: &[&str] = &[
+    "stun:stun.l.google.com:19302",
+    "stun:stun.cloudflare.com:3478",
+];
+
 pub(crate) fn to_rtc_ice_servers(servers: &[IceServerConfig]) -> Vec<RTCIceServer> {
-    servers
-        .iter()
-        .map(|s| RTCIceServer {
-            urls: s.urls.clone(),
-            username: s.username.clone().unwrap_or_default(),
-            credential: s.credential.clone().unwrap_or_default(),
-            ..Default::default()
-        })
-        .collect()
+    let mut out = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    let mut seen_stun = std::collections::HashSet::new();
+
+    for server in servers {
+        let mut urls = Vec::new();
+        for raw in &server.urls {
+            let u = raw.trim();
+            if u.is_empty() {
+                continue;
+            }
+            let lower = u.to_ascii_lowercase();
+            if lower.starts_with("stuns:") || lower.starts_with("turns:") {
+                continue;
+            }
+            if lower.starts_with("turn:")
+                && (lower.contains("transport=tcp") || lower.contains("transport=tls"))
+            {
+                continue;
+            }
+            if lower.starts_with("stun:") {
+                if seen_stun.insert(lower.clone()) {
+                    urls.push(u.to_string());
+                }
+                continue;
+            }
+            if seen_urls.insert(lower) {
+                urls.push(u.to_string());
+            }
+        }
+        if urls.is_empty() {
+            continue;
+        }
+        out.push(RTCIceServer {
+            urls,
+            username: server.username.clone().unwrap_or_default(),
+            credential: server.credential.clone().unwrap_or_default(),
+        });
+    }
+
+    if !servers.is_empty() {
+        let missing: Vec<String> = FALLBACK_STUN_URLS
+            .iter()
+            .filter(|u| !seen_stun.contains(&u.to_ascii_lowercase()))
+            .map(|u| (*u).to_string())
+            .collect();
+        if !missing.is_empty() {
+            out.push(RTCIceServer {
+                urls: missing,
+                username: String::new(),
+                credential: String::new(),
+            });
+        }
+    }
+
+    out
 }
 
 fn spawn_host_audio_pipeline(
@@ -1420,6 +1472,39 @@ fn spawn_host_audio_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adds_public_stun_fallbacks_and_filters_unsupported_turn_transports() {
+        let servers = vec![IceServerConfig {
+            urls: vec![
+                "stun:sharedesk.mirx.com.ar:3478".into(),
+                "turn:sharedesk.mirx.com.ar:3478?transport=udp".into(),
+                "turn:sharedesk.mirx.com.ar:3478?transport=tcp".into(),
+                "turns:sharedesk.mirx.com.ar:5349?transport=tcp".into(),
+            ],
+            username: Some("user".into()),
+            credential: Some("pass".into()),
+        }];
+
+        let converted = to_rtc_ice_servers(&servers);
+        assert_eq!(converted.len(), 2);
+        assert_eq!(
+            converted[0].urls,
+            vec![
+                "stun:sharedesk.mirx.com.ar:3478".to_string(),
+                "turn:sharedesk.mirx.com.ar:3478?transport=udp".to_string(),
+            ]
+        );
+        assert_eq!(converted[0].username, "user");
+        assert_eq!(converted[1].urls.len(), 2);
+        assert!(converted[1].urls.iter().any(|u| u.contains("google.com")));
+        assert!(converted[1].urls.iter().any(|u| u.contains("cloudflare.com")));
+    }
+
+    #[test]
+    fn empty_ice_server_list_remains_local_only() {
+        assert!(to_rtc_ice_servers(&[]).is_empty());
+    }
 
     #[test]
     fn normalizes_empty_ice_mid_for_mobile_webrtc() {

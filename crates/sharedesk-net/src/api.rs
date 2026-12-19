@@ -3,7 +3,7 @@ use reqwest::Client;
 
 use sharedesk_proto::{
     AuthTokenResponse, BindDeviceRequest, DeviceId, DeviceLookupResponse, DeviceRecord,
-    LoginRequest, RegisterAccountRequest,
+    DirectoryEntry, LoginRequest, RegisterAccountRequest,
 };
 
 #[derive(Clone)]
@@ -120,6 +120,20 @@ impl AccountClient {
             bail!("unbind_device failed ({status}): {text}");
         }
         Ok(())
+    }
+
+    pub async fn directory(&self) -> Result<Vec<DirectoryEntry>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/directory", self.base_url))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("directory failed ({status}): {text}");
+        }
+        Ok(resp.json().await?)
     }
 
     pub async fn device_status(&self, device_id: DeviceId) -> Result<DeviceLookupResponse> {

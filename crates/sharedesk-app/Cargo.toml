@@ -9,8 +9,10 @@ name = "sharedesk"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm = "0.10"
 anyhow.workspace = true
 arboard = "3.4"
+base64.workspace = true
 clap.workspace = true
 directories.workspace = true
 eframe = { version = "0.29", default-features = false, features = [
@@ -21,6 +23,7 @@ eframe = { version = "0.29", default-features = false, features = [
 ] }
 egui = "0.29"
 hostname = "0.4"
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sharedesk-capture.workspace = true
